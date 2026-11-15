@@ -47,15 +47,15 @@ function browserStorage() {
   return { getItem: k => read()[k] ?? null, setItem: (k, v) => write({ ...read(), [k]: v }), removeItem: k => { const d = read(); delete d[k]; write(d); } };
 }
 
-export function createApi(store, { storage = browserStorage(), onChange = () => {}, refreshMs = 5000, app, viso = VISO_KEY, kv } = {}) {
+export function createApi(store, { storage = browserStorage(), onChange = () => {}, refreshMs = 60000, app, viso = VISO_KEY, kv } = {}) {
   const mem = new Map();
   const fallback = storage ?? { getItem: k => mem.get(k) ?? null, setItem: (k, v) => mem.set(k, v), removeItem: k => mem.delete(k) };
   let disk = fallback;
   const get = (k, d) => { try { return JSON.parse(disk.getItem(k)) ?? d; } catch { return d; } };
   const set = (k, v) => { try { disk.setItem(k, JSON.stringify(v)); } catch {} };
   const del = k => { try { disk.removeItem(k); } catch {} };
-  const cache = new Map(), gradeCache = new Map(), checked = new Map();
-  const clearCache = () => { cache.clear(); gradeCache.clear(); };
+  const cache = new Map(), gradeCache = new Map(), checked = new Map(), inFlight = new Map();
+  const clearCache = () => { cache.clear(); gradeCache.clear(); checked.clear(); inFlight.clear(); };
   let S = null; // { sk, dev, box, pk, cert, tag, name, index }
 
   // `kv` resolves to { get(key) -> string | null, put(key, value) } kept by the node (the identity delegate): it survives reloads and the
@@ -109,21 +109,30 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     // a teacher's classes have derived addresses, so a new device with the same key finds them again; students rejoin with the code.
     // Resuming a known identity does not wait for it: the saved list is enough, and what is new shows up when it is found.
     const mine = S, found = (async () => {
+      let dirty = false;
       for (let i = 0; ; i++) {
         const id = await classId(i);
-        if (!(mine.index.includes(id) || await load(id))) break;
-        if (!mine.index.includes(id)) mine.index.push(id);
+        const known = mine.index.includes(id);
+        let ok = known;
+        if (!ok) {
+          try { ok = !!(await load(id)); } catch { break; }
+        }
+        if (!ok) break;
+        if (!known) { mine.index.push(id); dirty = true; }
       }
       // a new device has no saved name: take the one already published in the classes
       if (!name) for (const id of mine.index) {
         const st = cache.get(id), n = id.slice(0, 64) === mine.pk ? J(st?.records['meta:class'] ?? { data: '{}' }).owner : J(st?.records['member:' + mine.pk] ?? { data: '{}' }).name;
-        if (n) { mine.name = n; break; }
+        if (n) { mine.name = n; dirty = true; break; }
       }
-      mine.save();
-      set('aula-profile', { name: mine.name });
+      if (dirty) {
+        mine.save();
+        set('aula-profile', { name: mine.name });
+      }
+      return dirty;
     })();
     if (wait) await found;
-    else found.then(() => onChange(), () => {});
+    else found.then(dirty => dirty && onChange(), () => {});
   }
   const classId = async i => S.pk + hex((await sha256(unhex(S.sk), enc.encode('class'), enc.encode(String(i)))).slice(0, 16)) + S.tag;
 
@@ -202,20 +211,28 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     cache.set(id, cur);
     return changed;
   }
+  function fetchState(id) {
+    let p = inFlight.get(id);
+    if (!p) {
+      p = store.get(id).finally(() => { if (inFlight.get(id) === p) inFlight.delete(id); });
+      inFlight.set(id, p);
+    }
+    return p;
+  }
   store.onUpdate?.(id => {
     checked.set(id, 0);
-    if (cache.has(id)) store.get(id).then(st => st && absorb(id, st) && onChange()).catch(() => {});
+    if (cache.has(id)) fetchState(id).then(st => { checked.set(id, Date.now()); return st && absorb(id, st) && onChange(); }).catch(() => {});
   });
-  // cached state at once, refreshed from the network in the background (at most every `refreshMs`)
+  // cached state at once, refreshed from the network in the background (at most every `refreshMs`, deduplicated in flight)
   async function load(id) {
     if (cache.has(id)) {
-      if (Date.now() - (checked.get(id) ?? 0) >= refreshMs) {
+      if (!inFlight.has(id) && Date.now() - (checked.get(id) ?? 0) >= refreshMs) {
         checked.set(id, Date.now());
-        store.get(id).then(st => st && absorb(id, st) && onChange()).catch(() => {});
+        fetchState(id).then(st => st && absorb(id, st) && onChange()).catch(() => {});
       }
       return cache.get(id);
     }
-    const st = await store.get(id);
+    const st = await fetchState(id);
     if (!st) return null;
     checked.set(id, Date.now());
     absorb(id, st);
@@ -248,17 +265,22 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   const visible = (p, role) => role === 'teacher' || !p.publish_at || p.publish_at <= new Date().toISOString();
 
   async function findPost(pid, write = false) {
-    await Promise.all(S.index.map(load));
-    for (const id of S.index) {
-      const rec = cache.get(id)?.records['post:' + pid];
-      if (rec && !rec.deleted) {
-        const [st, role] = await need(id);
-        if (write && metaOf(st).archived) fail('Class is archived', 409);
-        if (!visible(J(rec), role)) fail('Not found', 404);
-        return { id, st, role, rec, p: { id: pid, ...J(rec) } };
+    const pick = async () => {
+      for (const id of S.index) {
+        const rec = cache.get(id)?.records['post:' + pid];
+        if (rec && !rec.deleted) {
+          const [st, role] = await need(id);
+          if (write && metaOf(st).archived) fail('Class is archived', 409);
+          if (!visible(J(rec), role)) fail('Not found', 404);
+          return { id, st, role, rec, p: { id: pid, ...J(rec) } };
+        }
       }
-    }
-    return fail('Not found', 404);
+      return null;
+    };
+    const hit = await pick();
+    if (hit) return hit;
+    await Promise.allSettled(S.index.map(load));
+    return (await pick()) ?? fail('Not found', 404);
   }
   const gradeKey = (pid, pk) => `grade:${pid}:${pk}`;
   const gradeAad = (id, key) => `aula-grade-v1|${id}|${key}`;
@@ -300,7 +322,8 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     return { id: pid, ...p, audience: undefined, author: nameOf(id, st, r.by), comments: live(st, `cmt:${pid}:`).length, files: [], mine };
   };
   const classRow = async id => {
-    const st = await load(id);
+    let st = null;
+    try { st = await load(id); } catch { st = cache.get(id) ?? null; }
     return st && roleOf(id, st) && { id, name: metaOf(st).name, section: metaOf(st).section ?? null, archived: metaOf(st).archived ? 1 : 0, role: roleOf(id, st) };
   };
   const publishName = async () => {
@@ -363,6 +386,8 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     const id = str(body.code).toLowerCase();
     if (!/^[0-9a-f]{112}$/.test(id)) fail('No class with that code', 404);
     cache.delete(id);
+    checked.delete(id);
+    inFlight.delete(id);
     const st = await load(id);
     if (!st) fail('No class with that code', 404);
     if (metaOf(st).archived) fail('Class is archived', 409);
@@ -397,7 +422,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   });
 
   route('GET', '/work', async () => {
-    await Promise.all(S.index.map(load));
+    await Promise.allSettled(S.index.map(load));
     const groups = await Promise.all(S.index.map(async id => {
       const st = cache.get(id), role = st && roleOf(id, st);
       if (!role || metaOf(st).archived) return [];

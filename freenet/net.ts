@@ -62,6 +62,7 @@ function node(): Promise<FreenetWsApi> {
       onOpen: () => resolve(a),
       onClose() {
         apiP = undefined;
+        subscribed.clear();
         delegateWaiters.splice(0).forEach((w) => w.reject(new Error("socket closed"))); // their replies will never come
         reject(new Error("Freenet WebSocket closed"));
       },
@@ -80,6 +81,7 @@ const classCode = () =>
   })());
 
 const keyIds = new Map<string, string>();
+const subscribed = new Set<string>();
 const keyOf = async (paramsHex: string) => {
   const { hash } = await classCode();
   const key = new ContractKey(blake3(new Uint8Array([...hash, ...hexBytes(paramsHex)])), hash);
@@ -93,7 +95,8 @@ export const store = {
   async get(id: string) {
     const client = await node();
     try {
-      const r = await withTimeout(client.get(new GetRequest(await keyOf(id), false, true)));
+      const r = await withTimeout(client.get(new GetRequest(await keyOf(id), false, !subscribed.has(id))));
+      subscribed.add(id);
       return r.state.length ? JSON.parse(new TextDecoder().decode(Uint8Array.from(r.state))) : { records: {} };
     } catch (e) {
       if (/not found/i.test(String(e))) return null;
@@ -112,6 +115,7 @@ export const store = {
     const { code, hash } = await classCode();
     const contract = new WasmContractV1(new ContractCodeT(Array.from(code), Array.from(hash)), Array.from(hexBytes(id)), key);
     await withTimeout(client.put(new PutRequest(new ContractContainer(ContractType.WasmContractV1, contract), bytes, new RelatedContractsT(), true)));
+    subscribed.add(id);
   },
   onUpdate(fn: (id: string) => void) {
     const h = (k: string) => { const id = keyIds.get(k); if (id) fn(id); };

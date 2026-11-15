@@ -84,6 +84,8 @@ test('class flow with local keys: create, join, post, submit, comment, remove', 
   await assert.rejects(T(`/classes/${id}/posts`, 'POST', { kind: 'quiz', title: 'q' }, tt), /Freenet/);
 
   await T(`/classes/${id}/members/${(await S('/me', 'GET', undefined, st)).id}`, 'DELETE', undefined, tt);
+  await S(`/classes/${id}`, 'GET', undefined, st);
+  await settle();
   await assert.rejects(S(`/posts/${hw}/submission`, 'PUT', { text: 'late', submit: true }, st), /Not found/);
 });
 
@@ -373,4 +375,50 @@ test('Viso teacher and Viso student can grade and return encrypted grades', asyn
   await settle();
   const mine = (await S(`/posts/${hw}`, 'GET', undefined, st)).submission;
   assert.deepEqual([mine.grade, mine.feedback, mine.returned], [18, 'well done', 1]);
+});
+
+test('in-flight deduplication and timeout resilience for classes, work, and cached posts', async () => {
+  const base = memoryStore(), T = client(base);
+  const tt = await T.id.create('Prof');
+  const c1 = (await T('/classes', 'POST', { name: 'Healthy' }, tt)).id;
+  const c2 = (await T('/classes', 'POST', { name: 'Broken' }, tt)).id;
+  const p1 = (await T(`/classes/${c1}/posts`, 'POST', { kind: 'assignment', title: 'A1' }, tt)).id;
+
+  const S = client(base), st = await S.id.create('Stud');
+  await S('/join', 'POST', { code: c1 }, st);
+  await S('/join', 'POST', { code: c2 }, st);
+
+  // fresh student client with saved index + counting/fault-injecting store
+  const storeMem = new Map([[`aula-classes-${(await S('/me', 'GET', undefined, st)).id}`, JSON.stringify([c1, c2])]]);
+  const storage = { getItem: k => storeMem.get(k) ?? null, setItem: (k, v) => storeMem.set(k, v), removeItem: k => storeMem.delete(k) };
+  const gets = new Map();
+  let failC2 = false;
+  const countedStore = {
+    async get(id) {
+      gets.set(id, (gets.get(id) ?? 0) + 1);
+      if (failC2 && id === c2) throw new Error('Freenet request timeout');
+      await new Promise(r => setTimeout(r, 15));
+      return base.get(id);
+    },
+    push: base.push.bind(base),
+  };
+
+  // concurrent requests on a cold cache coalesce into one store.get per class
+  const S2 = createApi(countedStore, { storage, refreshMs: 60000, app: APP });
+  await Promise.all([S2('/classes', 'GET', undefined, st), S2('/work', 'GET', undefined, st), S2(`/classes/${c1}`, 'GET', undefined, st)]);
+  assert.equal(gets.get(c1), 1, 'concurrent loads share one in-flight request');
+  assert.equal(gets.get(c2), 1);
+
+  // if c2 times out on a fresh client, c1 still loads in /classes, /work, and /posts/:id
+  failC2 = true;
+  gets.clear();
+  const S3 = createApi(countedStore, { storage, refreshMs: 60000, app: APP });
+  const classes = await S3('/classes', 'GET', undefined, st);
+  assert.deepEqual(classes.map(c => c.id), [c1]);
+  const work = await S3('/work', 'GET', undefined, st);
+  assert.deepEqual(work.map(w => w.id), [p1]);
+  // c1 is already cached with p1, so opening p1 does not wait on or retry c2
+  const beforeC2Gets = gets.get(c2) ?? 0;
+  assert.equal((await S3(`/posts/${p1}`, 'GET', undefined, st)).post.id, p1);
+  assert.equal(gets.get(c2) ?? 0, beforeC2Gets);
 });

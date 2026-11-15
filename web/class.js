@@ -6,8 +6,9 @@ const KIND = { announcement: 'Announcement', assignment: 'Assignment', quiz: 'Qu
 const POSTED = { assignment: '{name} posted a new assignment: {title}', quiz: '{name} posted a new quiz: {title}', material: '{name} posted new material: {title}' };
 
 export async function classPage(cid, sub = '', classes) {
-  const c = await api('/classes/' + cid), teacher = c.role === 'teacher';
-  const work = sub === '' && !c.class.archived ? (await api('/work')).filter(x => x.class_id === cid) : [];
+  const [c, allWork] = await Promise.all([api('/classes/' + cid), sub === '' ? api('/work') : Promise.resolve([])]);
+  const teacher = c.role === 'teacher';
+  const work = sub === '' && !c.class.archived ? allWork.filter(x => x.class_id === cid) : [];
   const tabs = [['', 'Stream'], ['classwork', 'Classwork'], ['people', 'People'], has('grades') && ['grades', 'Grades']].filter(Boolean);
   const body = await ({ '': stream, classwork, people, ...(has('grades') && { grades }), settings: teacher ? settings : stream }[sub] || stream)(c, cid, work);
   const bar = h('div', { class: 'tabbar' },
