@@ -1,5 +1,5 @@
 // The class page: Stream, Classwork, People, Grades and Settings.
-import { state, h, icon, api, safe, iso, upload, save, rerender, avatar, colorOf, menu, attachment, field, dot, audiencePicker, linkAdder, KIND_ICON } from './lib.js';
+import { state, h, icon, api, has, safe, iso, upload, save, rerender, avatar, colorOf, menu, attachment, field, dot, audiencePicker, linkAdder, KIND_ICON } from './lib.js';
 import { t, short, shortDay } from './i18n.js';
 
 const KIND = { announcement: 'Announcement', assignment: 'Assignment', quiz: 'Quiz', material: 'Material' };
@@ -8,8 +8,8 @@ const POSTED = { assignment: '{name} posted a new assignment: {title}', quiz: '{
 export async function classPage(cid, sub = '', classes) {
   const c = await api('/classes/' + cid), teacher = c.role === 'teacher';
   const work = sub === '' && !c.class.archived ? (await api('/work')).filter(x => x.class_id === cid) : [];
-  const tabs = [['', 'Stream'], ['classwork', 'Classwork'], ['people', 'People'], ['grades', 'Grades']];
-  const body = await ({ '': stream, classwork, people, grades, settings: teacher ? settings : stream }[sub] || stream)(c, cid, work);
+  const tabs = [['', 'Stream'], ['classwork', 'Classwork'], ['people', 'People'], has('grades') && ['grades', 'Grades']].filter(Boolean);
+  const body = await ({ '': stream, classwork, people, ...(has('grades') && { grades }), settings: teacher ? settings : stream }[sub] || stream)(c, cid, work);
   const bar = h('div', { class: 'tabbar' },
     h('nav', { class: 'tabs' }, tabs.map(([k, n]) => h('a', { href: '#/c/' + cid + (k && '/' + k), class: k === sub ? 'on' : '' }, t(n)))),
     h('span', { class: 'grow' }),
@@ -25,9 +25,9 @@ function stream(c, cid, work) {
   banner.style.backgroundColor = colorOf(cls.id);
 
   const soon = work.filter(x => x.due && x.due > new Date().toISOString() && !x.submitted_at).slice(0, 3);
+  const copyBtn = h('button', { class: 'text', onclick: () => navigator.clipboard?.writeText(cls.code).then(() => (copyBtn.textContent = t('Copied')), () => {}) }, t('Copy'));
   const side = [
-    teacher && !cls.archived ? h('div', { class: 'card' }, h('h3', {}, t('Class code')), h('div', { class: 'code' }, cls.code),
-      h('button', { class: 'text', onclick: () => navigator.clipboard?.writeText(cls.code) }, t('Copy'))) : null,
+    teacher && !cls.archived ? h('div', { class: 'card' }, h('h3', {}, t('Class code')), h('div', { class: 'code' }, cls.code), copyBtn) : null,
     h('div', { class: 'card' }, h('h3', {}, t('Due soon')),
       soon.length ? soon.map(x => h('p', {}, h('small', {}, t('Due {d}', { d: short(x.due) })), h('br'), h('a', { href: '#/p/' + x.id }, x.title)))
         : h('small', {}, t('No work due soon')), h('a', { class: 'more', href: '#/work' }, t('View all'))),
@@ -50,17 +50,25 @@ function stream(c, cid, work) {
 const students = c => c.people.filter(p => p.role === 'student');
 const forN = n => t(n === 1 ? 'For {n} student' : 'For {n} students', { n });
 
+async function publishPost(cid, body, files, links) {
+  const { id } = await api(`/classes/${cid}/posts`, 'POST', body);
+  try {
+    for (const f of files.files) await upload(id, f);
+    await links.save(id);
+  } catch (e) {
+    await api('/posts/' + id, 'DELETE').catch(() => {});
+    throw e;
+  }
+  rerender();
+}
+
 function announce(cid, studentList, done) {
   const text = h('textarea', { rows: 4, placeholder: t('Announce something to your class') });
   const topic = h('input', { placeholder: t('Topic (optional)') });
   const files = h('input', { type: 'file', multiple: true }), aud = audiencePicker(studentList), links = linkAdder();
-  return h('div', { class: 'card' }, text, topic, aud.el, files, links.el, h('div', { class: 'actions' }, h('button', { class: 'text', onclick: done }, t('Cancel')),
-    h('button', { class: 'pill', onclick: safe(async () => {
-      const { id } = await api(`/classes/${cid}/posts`, 'POST', { kind: 'announcement', body: text.value, topic: topic.value, audience: aud.value() });
-      for (const f of files.files) await upload(id, f);
-      await links.save(id);
-      rerender();
-    }) }, t('Post'))));
+  return h('div', { class: 'card' }, text, topic, has('audience') ? aud.el : null, has('files') ? files : null, has('links') ? links.el : null,
+    h('div', { class: 'actions' }, h('button', { class: 'text', onclick: done }, t('Cancel')),
+      h('button', { class: 'pill', onclick: safe(() => publishPost(cid, { kind: 'announcement', body: text.value, topic: topic.value, audience: has('audience') ? aud.value() : undefined }, files, links)) }, t('Post'))));
 }
 
 // ---------- classwork ----------
@@ -86,18 +94,14 @@ function composer(cid, kind, topics, studentList, done) {
   topic.setAttribute('list', 'topics'); // `list` is read-only as a property
   const due = h('input', { type: 'datetime-local' }), pts = h('input', { type: 'number', min: 0 }), pub = h('input', { type: 'datetime-local' });
   const files = h('input', { type: 'file', multiple: true }), qb = quizBuilder(), aud = audiencePicker(studentList), links = linkAdder();
-  const send = safe(async () => {
-    const { id } = await api(`/classes/${cid}/posts`, 'POST', {
-      kind, title: title.value, body: text.value, topic: topic.value, due: iso(due), publish_at: iso(pub),
-      points: pts.value === '' ? null : +pts.value, quiz: kind === 'quiz' ? qb.value() : undefined, audience: aud.value(),
-    });
-    for (const f of files.files) await upload(id, f);
-    await links.save(id);
-    rerender();
-  });
+  const send = safe(() => publishPost(cid, {
+    kind, title: title.value, body: text.value, topic: topic.value, due: iso(due), publish_at: iso(pub),
+    points: pts.value === '' ? null : +pts.value, quiz: kind === 'quiz' ? qb.value() : undefined, audience: has('audience') ? aud.value() : undefined,
+  }, files, links));
   return h('div', { class: 'card' }, h('h3', {}, t(KIND[kind])), title, text, h('datalist', { id: 'topics' }, topics.map(x => h('option', { value: x }))), topic,
     kind === 'assignment' || kind === 'quiz' ? field(t('Due'), due) : null, kind === 'assignment' ? field(t('Points'), pts) : null, field(t('Publish later'), pub),
-    kind === 'quiz' ? qb.el : null, aud.el, files, links.el, h('div', { class: 'actions' }, h('button', { class: 'text', onclick: done }, t('Cancel')), h('button', { class: 'pill', onclick: send }, t('Post'))));
+    kind === 'quiz' && has('quiz') ? qb.el : null, has('audience') ? aud.el : null, has('files') ? files : null, has('links') ? links.el : null,
+    h('div', { class: 'actions' }, h('button', { class: 'text', onclick: done }, t('Cancel')), h('button', { class: 'pill', onclick: send }, t('Post'))));
 }
 
 function classwork(c, cid) {
@@ -106,7 +110,7 @@ function classwork(c, cid) {
   const slot = h('div'), list = h('div');
   const filter = h('select', { 'aria-label': t('Filter by topic') }, h('option', { value: '' }, t('All topics')), topics.map(x => h('option', { value: x }, x)));
   const open = kind => slot.replaceChildren(composer(cid, kind, topics, students(c), () => slot.replaceChildren()));
-  const create = teacher && !cls.archived ? menu([['assignment', 'Assignment'], ['quiz', 'Quiz'], ['material', 'Material']].map(([k, n]) => ({ label: t(n), onclick: () => open(k) })),
+  const create = teacher && !cls.archived ? menu([['assignment', 'Assignment'], has('quiz') && ['quiz', 'Quiz'], ['material', 'Material']].filter(Boolean).map(([k, n]) => ({ label: t(n), onclick: () => open(k) })),
     h('span', { class: 'pill' }, icon('add', 20), t('Create'))) : null;
 
   const row = p => {
@@ -140,7 +144,7 @@ function people(c, cid) {
     const items = [];
     if (p.id === state.me.id) { if (!owner) items.push({ label: t('Leave class'), onclick: act(p, `/classes/${cid}/members/${p.id}`, 'DELETE', t('Leave this class?'), () => { location.hash = '#/'; }) }); }
     else if (teacher && (p.role === 'student' || owner)) {
-      if (p.role === 'student') items.push({ label: t('Reset password'), onclick: act(p, `/classes/${cid}/members/${p.id}/reset`, 'POST', t('Reset the password of {name}? They will be signed out everywhere.', { name: p.name }),
+      if (p.role === 'student' && has('resetPassword')) items.push({ label: t('Reset password'), onclick: act(p, `/classes/${cid}/members/${p.id}/reset`, 'POST', t('Reset the password of {name}? They will be signed out everywhere.', { name: p.name }),
         r => alert(t('Username: {u}\nTemporary password: {p}\nTell them to change it in Profile. It is shown only once.', { u: r.username, p: r.password }))) });
       items.push({ label: t('Remove'), danger: true, onclick: act(p, `/classes/${cid}/members/${p.id}`, 'DELETE', t('Remove {name} from the class?', { name: p.name }), rerender) });
     }
@@ -172,5 +176,5 @@ function settings(c, cid) {
     h('form', { class: 'card', onsubmit: safe(async e => { e.preventDefault(); await api('/classes/' + cid, 'PATCH', { name: name.value, section: section.value }); rerender(); }) }, name, section, h('div', { class: 'actions' }, h('button', { class: 'pill' }, t('Save')))),
     h('div', { class: 'card' }, h('p', {}, t('Student code'), ': ', h('strong', {}, cls.code)), cls.teacher_code ? h('p', {}, t('Co-teacher code'), ': ', h('strong', {}, cls.teacher_code)) : null),
     h('div', { class: 'row' }, h('button', { class: 'pill', onclick: safe(async () => { await api('/classes/' + cid, 'PATCH', { archived: !cls.archived }); rerender(); }) }, cls.archived ? t('Unarchive') : t('Archive')),
-      cls.owner ? h('button', { class: 'pill danger', onclick: safe(async () => { if (confirm(t('Delete this class and everything in it?'))) { await api('/classes/' + cid, 'DELETE'); location.hash = '#/'; } }) }, t('Delete class')) : null));
+      cls.owner && has('deleteClass') ? h('button', { class: 'pill danger', onclick: safe(async () => { if (confirm(t('Delete this class and everything in it?'))) { await api('/classes/' + cid, 'DELETE'); location.hash = '#/'; } }) }, t('Delete class')) : null));
 }

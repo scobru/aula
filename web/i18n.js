@@ -14,6 +14,9 @@ const IT = {
   'The key must be 64 hexadecimal characters.': 'La chiave deve essere di 64 caratteri esadecimali.', 'You chose not to share a persona.': 'Hai scelto di non condividere una persona.',
   'No sign-in is in progress here: the page lost it while you were at Viso, or this address was already used. Start again.': 'Nessun accesso in corso qui: la pagina l\'ha perso mentre eri su Viso, oppure questo indirizzo è già stato usato. Ricomincia.', 'This is not the sign-in started here. Start again.': 'Questo non è l\'accesso iniziato qui. Ricomincia.', 'The proof is too old or the clock is off. Start again.': 'La prova è troppo vecchia o l\'orologio è sbagliato. Ricomincia.',
   'The Viso signature does not verify.': 'La firma di Viso non è valida.', 'Not available on Freenet yet': 'Non ancora disponibile su Freenet',
+  'There is no password on Freenet: your key is your identity': 'Su Freenet non c\'è una password: la tua chiave è la tua identità',
+  'A class cannot be deleted on Freenet: archive it instead': 'Su Freenet non si può eliminare una classe: archiviala',
+  'You were removed from this class': 'Sei stato rimosso da questa classe',
   // home
   'Your classes': 'Le tue classi', 'No classes yet.': 'Ancora nessuna classe.', 'Archived ({n})': 'Archiviate ({n})', 'Create a class': 'Crea una classe',
   'Join with a code': 'Entra con un codice', 'Class name': 'Nome della classe', 'Code': 'Codice', 'Go': 'Vai', 'teacher': 'docente', 'student': 'studente',

@@ -15,6 +15,7 @@ export const h = (tag, p = {}, ...kids) => {
   return e;
 };
 export const rerender = () => dispatchEvent(new Event('hashchange'));
+export const has = feat => globalThis.AULA_API?.features?.[feat] ?? true;
 export const safe = fn => async (...a) => { try { await fn(...a); } catch (e) { alert(t(e.message)); } };
 export const iso = el => (el.value ? new Date(el.value).toISOString() : null);
 
@@ -40,12 +41,14 @@ export async function api(url, method = 'GET', body) {
 }
 
 export async function upload(postId, file) {
+  if (globalThis.AULA_API) return api(`/files?post=${postId}&name=${encodeURIComponent(file.name)}`, 'POST', file);
   const r = await fetch(`/api/files?post=${postId}&name=${encodeURIComponent(file.name)}`, { method: 'POST', headers: auth(), body: file });
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
 }
 
 // downloads need the auth header, so fetch a blob instead of linking
 export async function save(url, name) {
+  if (globalThis.AULA_API) return alert(t('Not available on Freenet yet'));
   const r = await fetch('/api' + url, { headers: auth() });
   if (!r.ok) return alert(t('Download failed'));
   const a = h('a', { href: URL.createObjectURL(await r.blob()), download: name });

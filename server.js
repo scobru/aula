@@ -59,7 +59,7 @@ function postFields(kind, b) {
     return isNaN(d) ? bad('Invalid ' + label) : d.toISOString();
   };
   const points = b.points == null || b.points === '' ? null : Number(b.points);
-  if (points != null && !(points >= 0)) bad('Invalid points');
+  if (points != null && !(Number.isFinite(points) && points >= 0)) bad('Invalid points');
   const graded = kind === 'assignment' || kind === 'quiz';
   return {
     title: title || null, body, topic: str(b.topic).slice(0, 60) || null,
@@ -403,8 +403,9 @@ export function createServer({
     const old = mySubmission(pid, user.id);
     if (old?.returned) bad('Already returned', 409);
     const b = await json();
+    const submittedAt = b.submit ? (b.keep_date && old?.submitted_at ? old.submitted_at : now()) : null;
     run('INSERT INTO submissions(id, post_id, user_id, text, submitted_at) VALUES(?,?,?,?,?) ON CONFLICT(post_id, user_id) DO UPDATE SET text=excluded.text, submitted_at=excluded.submitted_at',
-      id(), pid, user.id, str(b.text), b.submit ? now() : null);
+      id(), pid, user.id, str(b.text), submittedAt);
     if (b.submit && !old?.submitted_at) notify(members(p.class_id, 'teacher'), 'submitted', { student: user.name, title: postTitle(p) }, '#/p/' + pid);
   });
 
@@ -426,7 +427,7 @@ export function createServer({
     if (!s) bad('Not found', 404);
     needRole(s.class_id, user.id, 'teacher', true);
     const b = await json(), grade = b.grade == null || b.grade === '' ? null : Number(b.grade);
-    if (grade !== null && !(grade >= 0 && (s.points == null || grade <= s.points))) bad('Invalid grade');
+    if (grade !== null && !(Number.isFinite(grade) && grade >= 0 && (s.points == null || grade <= s.points))) bad('Invalid grade');
     const ret = b.return ? 1 : 0;
     run('UPDATE submissions SET grade=?, feedback=?, returned=? WHERE id=?', grade, str(b.feedback) || null, ret, sid);
     if (ret) notify([s.user_id], 'returned', { title: postTitle(s) }, '#/p/' + s.post_id);
@@ -577,6 +578,11 @@ export function createServer({
       else res.destroy();
     }
   });
+  let dbClosed = false;
+  const closeDb = () => { if (!dbClosed) { dbClosed = true; try { db.close(); } catch {} } };
+  server.on('close', closeDb);
+  const rawClose = server.close.bind(server);
+  server.close = cb => { const listening = server.listening; const r = rawClose(cb); if (!listening) closeDb(); return r; };
   // for the operator: `node server.js reset-password <username>` (also the only way to recover a teacher)
   server.resetPassword = username => {
     const u = one('SELECT id FROM users WHERE username=?', str(username).toLowerCase());

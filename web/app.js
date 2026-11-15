@@ -88,7 +88,7 @@ function archivedPage(classes) {
 
 const workRow = x => h('a', { class: 'cw-row', href: '#/p/' + x.id }, h('span', { class: 'ico' }, icon(KIND_ICON[x.kind], 20)),
   h('span', { class: 'grow' }, x.title, h('br'), h('small', {}, x.class_name)),
-  h('small', {}, dot([x.grade != null && t('Grade: {g}', { g: x.grade }), x.role === 'teacher' && t('{n} to return', { n: x.to_return }), x.due && t('Due: {d}', { d: short(x.due) })])));
+  h('small', {}, dot([x.grade != null && t('Grade: {g}', { g: x.grade }), x.role === 'teacher' && x.to_return > 0 && t('{n} to return', { n: x.to_return }), x.due && t('Due: {d}', { d: short(x.due) })])));
 
 async function workPage() {
   const w = await api('/work'), cut = new Date().toISOString(), stu = w.filter(x => x.role === 'student');

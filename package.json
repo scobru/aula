@@ -7,7 +7,12 @@
   "engines": { "node": ">=22.5" },
   "scripts": {
     "start": "node --no-warnings server.js",
-    "test": "node --no-warnings --test test.js"
+    "test": "node --no-warnings --test test.js",
+    "freenet:build": "npm run build --prefix freenet",
+    "freenet:dist": "npm run dist --prefix freenet",
+    "freenet:publish": "npm run publish --prefix freenet",
+    "freenet:test": "npm test --prefix freenet",
+    "test:all": "npm test && npm run freenet:test"
   },
   "license": "MIT"
 }

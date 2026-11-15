@@ -12,7 +12,8 @@ const PW = crypto.randomBytes(9).toString('hex'), PW2 = PW + '2';
 const data = fs.mkdtempSync(path.join(os.tmpdir(), 'aula-'));
 const server = createServer({ data, maxUpload: 1000 });
 let base;
-after(() => { server.close(); fs.rmSync(data, { recursive: true, force: true }); });
+const closeServer = s => new Promise(r => { s.closeAllConnections?.(); s.listening ? s.close(() => r()) : (s.close(), r()); });
+after(async () => { await closeServer(server); fs.rmSync(data, { recursive: true, force: true }); });
 
 const call = async (token, method, url, body, raw) => {
   const r = await fetch(base + url, {
@@ -266,7 +267,7 @@ test('0.2 database (email column) migrates; old email still logs in as username'
   await new Promise(r => s.listen(0, '127.0.0.1', r));
   const r = await fetch(`http://127.0.0.1:${s.address().port}/api/login`, { method: 'POST', body: JSON.stringify({ username: 'old@x.org', password: PW }) });
   assert.equal(r.status, 200);
-  s.close(); fs.rmSync(dir, { recursive: true, force: true });
+  await closeServer(s); fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test('password reset: only for students that belong solely to your classes', async () => {
@@ -299,5 +300,23 @@ test('operator reset by username', async () => {
   const pw = s.resetPassword('OPER');
   assert.equal((await fetch(url + 'login', { method: 'POST', body: JSON.stringify({ username: 'oper', password: pw }) })).status, 200);
   assert.equal(s.resetPassword('nobody'), null);
-  s.close(); fs.rmSync(dir, { recursive: true, force: true });
+  await closeServer(s); fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('submission keep_date preserves submitted_at and non-finite numbers are rejected', async () => {
+  const { id: cid } = await ok(call(teacher, 'POST', '/api/classes', { name: 'Edge' }));
+  const code = (await ok(call(teacher, 'GET', `/api/classes/${cid}`))).class.code;
+  const ada = await signup('edgestu');
+  await ok(call(ada, 'POST', '/api/join', { code }));
+  await ok(call(teacher, 'POST', `/api/classes/${cid}/posts`, '{"kind":"assignment","title":"Inf","points":1e500}', true), 400);
+  const { id: pid } = await ok(call(teacher, 'POST', `/api/classes/${cid}/posts`, { kind: 'assignment', title: 'Keep' }));
+  await ok(call(ada, 'PUT', `/api/posts/${pid}/submission`, { text: 'v1', submit: true }));
+  const first = (await ok(call(ada, 'GET', `/api/posts/${pid}`))).submission.submitted_at;
+  await new Promise(r => setTimeout(r, 15));
+  await ok(call(ada, 'PUT', `/api/posts/${pid}/submission`, { text: 'v2', submit: true, keep_date: true }));
+  const second = (await ok(call(ada, 'GET', `/api/posts/${pid}`))).submission;
+  assert.equal(second.text, 'v2');
+  assert.equal(second.submitted_at, first);
+  const sid = (await ok(call(teacher, 'GET', `/api/posts/${pid}`))).submissions[0].id;
+  await ok(call(teacher, 'PUT', `/api/submissions/${sid}/grade`, '{"grade":1e500}', true), 400);
 });

@@ -245,3 +245,44 @@ test('node-kept store: a reload rewrites nothing, a failed read never overwrites
   assert.equal(D.id.saved(), 'cd'.repeat(32));
   assert.equal(JSON.parse(old.get('aula-state'))['aula-key'], JSON.stringify('cd'.repeat(32)));
 });
+
+test('banned rejoin rejected, archived blocks comment delete, import clears old profile, and onUpdate pushes changes', async () => {
+  const pushHandlers = [];
+  const baseStore = memoryStore();
+  const store = { ...baseStore, onUpdate(fn) { pushHandlers.push(fn); } };
+  let changes = 0;
+  const T = client(store, { onChange: () => { changes++; } });
+  const S = client(store);
+  const tt = await T.id.create('Prof'), st = await S.id.create('Bob');
+  assert.equal(T.features.quiz, false);
+  const { id } = await T('/classes', 'POST', { name: 'Bio' }, tt);
+  const pid = (await T(`/classes/${id}/posts`, 'POST', { kind: 'assignment', title: 'Lab' }, tt)).id;
+  await S('/join', 'POST', { code: id }, st);
+  await T(`/classes/${id}`, 'GET', undefined, tt);
+  await settle();
+  // ban removes Bob permanently; he cannot rejoin
+  const bobId = (await S('/me', 'GET', undefined, st)).id;
+  await T(`/classes/${id}/members/${bobId}`, 'DELETE', undefined, tt);
+  await assert.rejects(S('/join', 'POST', { code: id }, st), /removed/);
+  // live push notification updates teacher's cache and fires onChange
+  const S2 = client(store), st2 = await S2.id.create('Clara');
+  await S2('/join', 'POST', { code: id }, st2);
+  const beforeChanges = changes;
+  for (const h of pushHandlers) h(id);
+  await settle();
+  assert.ok(changes > beforeChanges);
+  assert.equal((await T(`/classes/${id}`, 'GET', undefined, tt)).people.some(p => p.name === 'Clara'), true);
+  // archived class blocks DELETE /comments/:id
+  await S2(`/posts/${pid}/comments`, 'POST', { body: 'hi' }, st2);
+  await T(`/classes/${id}`, 'PATCH', { archived: true }, tt);
+  const cmtId = (await T(`/posts/${pid}`, 'GET', undefined, tt)).comments[0].id;
+  await assert.rejects(T(`/comments/${cmtId}`, 'DELETE', undefined, tt), /archived/);
+  // importing another key without a name does not keep the previous identity's profile name
+  const storage = (() => { const m = new Map(); return { getItem: k => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: k => m.delete(k) }; })();
+  const M = client(store, { storage });
+  const first = await M.id.create('First Name');
+  assert.equal((await M('/me', 'GET', undefined, first)).name, 'First Name');
+  const third = await client(store).id.create('Third');
+  const imported = await M.id.import(third, '');
+  assert.notEqual((await M('/me', 'GET', undefined, imported)).name, 'First Name');
+});

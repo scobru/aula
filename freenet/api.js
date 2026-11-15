@@ -23,7 +23,7 @@ function postFields(kind, b) {
     return isNaN(d) ? fail('Invalid ' + label) : d.toISOString();
   };
   const points = b.points == null || b.points === '' ? null : Number(b.points);
-  if (points != null && !(points >= 0)) fail('Invalid points');
+  if (points != null && !(Number.isFinite(points) && points >= 0)) fail('Invalid points');
   return {
     title: title || null, body: body.slice(0, 20000), topic: str(b.topic).slice(0, 60) || null,
     due: kind === 'assignment' ? date(b.due, 'due date') : null, publish_at: date(b.publish_at, 'publish date'),
@@ -129,6 +129,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     set('aula-key', sk);
     session ? set('aula-session', session) : del('aula-session');
     if (str(name)) set('aula-profile', { name: str(name).slice(0, 100) });
+    else del('aula-profile');
     del('aula-locked');
     await start(sk);
     await persist();
@@ -184,12 +185,21 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
 
   const newer = (a, b) => a.updated_at > b.updated_at || (a.updated_at === b.updated_at && a.sig > b.sig);
   function absorb(id, st) {
-    const cur = cache.get(id) ?? { records: {} };
+    const cur = cache.get(id) ?? { records: {} }, teacher = teacherOf(id);
     let changed = !cache.has(id);
-    for (const [k, r] of Object.entries(st.records ?? {})) if (!cur.records[k] || newer(r, cur.records[k])) { cur.records[k] = r; changed = true; }
+    for (const [k, r] of Object.entries(st.records ?? {})) {
+      const prev = cur.records[k];
+      if (prev && k.startsWith('member:') && prev.by === teacher && prev.deleted && r.by !== teacher) continue;
+      if (prev && k.startsWith('cmt:') && r.by !== prev.by && r.by !== teacher) continue;
+      if (!prev || newer(r, prev)) { cur.records[k] = r; changed = true; }
+    }
     cache.set(id, cur);
     return changed;
   }
+  store.onUpdate?.(id => {
+    checked.set(id, 0);
+    if (cache.has(id)) store.get(id).then(st => st && absorb(id, st) && onChange()).catch(() => {});
+  });
   // cached state at once, refreshed from the network in the background (at most every `refreshMs`)
   async function load(id) {
     if (cache.has(id)) {
@@ -221,10 +231,11 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   const live = (st, prefix) => Object.entries(st.records).filter(([k, r]) => k.startsWith(prefix) && !r.deleted);
   const roleOf = (id, st) => (S.pk === teacherOf(id) ? 'teacher' : st.records['member:' + S.pk]?.deleted === false ? 'student' : null);
   const metaOf = st => J(st.records['meta:class'] ?? { data: '{}' });
-  async function need(id, want) {
+  async function need(id, want, write = false) {
     const st = await load(id), role = st && S.index.includes(id) ? roleOf(id, st) : null;
     if (!role) fail('Not found', 404);
     if (want && role !== want) fail('Teachers only', 403);
+    if (write && metaOf(st).archived) fail('Class is archived', 409);
     return [st, role];
   }
   const nameOf = (id, st, pk) => (pk === teacherOf(id) ? metaOf(st).owner : J(st.records['member:' + pk] ?? { data: '{}' }).name) || pk.slice(0, 8);
@@ -297,9 +308,12 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   route('POST', '/join', async ({ body }) => {
     const id = str(body.code).toLowerCase();
     if (!/^[0-9a-f]{112}$/.test(id)) fail('No class with that code', 404);
+    cache.delete(id);
     const st = await load(id);
     if (!st) fail('No class with that code', 404);
     if (metaOf(st).archived) fail('Class is archived', 409);
+    const m = st.records['member:' + S.pk];
+    if (m && m.by === teacherOf(id) && m.deleted) fail('You were removed from this class', 403);
     if (id.slice(0, 64) !== S.pk && roleOf(id, st) !== 'student') await write(id, [['member:' + S.pk, { name: S.name }]]);
     if (!S.index.includes(id)) { S.index.push(id); S.save(); }
     return { id };
@@ -342,8 +356,8 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   });
 
   route('POST', '/classes/:id/posts', async ({ params: [id], body }) => {
-    const [st] = await need(id, 'teacher'), kind = body.kind;
-    if (metaOf(st).archived) fail('Class is archived', 409);
+    await need(id, 'teacher', true);
+    const kind = body.kind;
     if (kind === 'quiz') fail(NA);
     if (!['announcement', 'assignment', 'material'].includes(kind)) fail('Invalid post type');
     if (body.audience != null) fail(NA);
@@ -372,9 +386,10 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     return out;
   });
   route('PUT', '/posts/:id/submission', async ({ params: [pid], body }) => {
-    const { id, role, p } = await findPost(pid, true);
+    const { id, st, role, p } = await findPost(pid, true);
     if (p.kind !== 'assignment' || role !== 'student') fail('Only students can submit to assignments', 403);
-    await write(id, [[`sub:${pid}:${S.pk}`, { text: str(body.text).slice(0, 20000), submitted_at: body.submit ? new Date().toISOString() : null }]]);
+    const old = body.keep_date ? J(st.records[`sub:${pid}:${S.pk}`] ?? { data: '{}' }).submitted_at : null;
+    await write(id, [[`sub:${pid}:${S.pk}`, { text: str(body.text).slice(0, 20000), submitted_at: body.submit ? (old || new Date().toISOString()) : null }]]);
   });
   route('POST', '/posts/:id/comments', async ({ params: [pid], body }) => {
     const { id } = await findPost(pid, true), text = str(body.body);
@@ -386,7 +401,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     for (const id of S.index) {
       const hit = Object.entries(cache.get(id)?.records ?? {}).find(([k, r]) => k.startsWith('cmt:') && k.endsWith(':' + cid) && !r.deleted);
       if (!hit) continue;
-      const [, role] = await need(id);
+      const [, role] = await need(id, undefined, true);
       if (hit[1].by !== S.pk && role !== 'teacher') fail('Not allowed', 403);
       return write(id, [[hit[0], {}, true]]);
     }
@@ -408,5 +423,6 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   };
   api.id = identity;
   api.ready = ready;
+  api.features = { quiz: false, files: false, links: false, grades: false, privateComments: false, audience: false, resetPassword: false, deleteClass: false };
   return api;
 }

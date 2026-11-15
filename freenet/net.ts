@@ -79,9 +79,12 @@ const classCode = () =>
     return { code, hash: blake3(code) };
   })());
 
+const keyIds = new Map<string, string>();
 const keyOf = async (paramsHex: string) => {
   const { hash } = await classCode();
-  return new ContractKey(blake3(new Uint8Array([...hash, ...hexBytes(paramsHex)])), hash);
+  const key = new ContractKey(blake3(new Uint8Array([...hash, ...hexBytes(paramsHex)])), hash);
+  keyIds.set(key.encode(), paramsHex);
+  return key;
 };
 
 /** Store for api.js; the class id is the contract parameters in hex. */
@@ -109,6 +112,11 @@ export const store = {
     const { code, hash } = await classCode();
     const contract = new WasmContractV1(new ContractCodeT(Array.from(code), Array.from(hash)), Array.from(hexBytes(id)), key);
     await withTimeout(client.put(new PutRequest(new ContractContainer(ContractType.WasmContractV1, contract), bytes, new RelatedContractsT(), true)));
+  },
+  onUpdate(fn: (id: string) => void) {
+    const h = (k: string) => { const id = keyIds.get(k); if (id) fn(id); };
+    listeners.add(h);
+    return () => { listeners.delete(h); };
   },
 };
 
@@ -182,5 +190,9 @@ async function delegateKv() {
 
 (globalThis as unknown as Record<string, unknown>).AULA_API = createApi(store, {
   kv: delegateKv,
-  onChange: () => globalThis.dispatchEvent(new Event("hashchange")),
+  onChange: () => {
+    const ae = globalThis.document?.activeElement;
+    if (globalThis.document?.querySelector("dialog[open]") || (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName))) return;
+    globalThis.dispatchEvent(new Event("hashchange"));
+  },
 });
