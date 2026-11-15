@@ -129,6 +129,20 @@ const showRoute = () => globalThis.parent?.postMessage({ __freenet_shell__: true
 globalThis.addEventListener("hashchange", showRoute);
 showRoute();
 
+// Intercept in-page `#/...` link clicks in window capture phase before Freenet's injected navigation_interceptor.js can reload the frame.
+globalThis.addEventListener?.("click", (e) => {
+  const me = e as MouseEvent;
+  if (me.defaultPrevented || me.button !== 0 || me.metaKey || me.ctrlKey || me.shiftKey || me.altKey) return;
+  const a = (me.target as Element | null)?.closest?.("a[href^='#']") as HTMLAnchorElement | null;
+  const href = a?.getAttribute("href");
+  if (!href || href === "#") return;
+  me.preventDefault();
+  me.stopImmediatePropagation();
+  globalThis.document?.querySelectorAll("details.menu[open]").forEach((d) => { (d as HTMLDetailsElement).open = false; });
+  if (globalThis.location.hash !== href) globalThis.location.hash = href;
+  else globalThis.dispatchEvent(new Event("hashchange"));
+}, true);
+
 console.info("Aula: page loaded"); // seen again after every click = the node's page reloads on navigation
 
 // ---------------------------------------------------------------- identity delegate

@@ -54,8 +54,8 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   const get = (k, d) => { try { return JSON.parse(disk.getItem(k)) ?? d; } catch { return d; } };
   const set = (k, v) => { try { disk.setItem(k, JSON.stringify(v)); } catch {} };
   const del = k => { try { disk.removeItem(k); } catch {} };
-  const cache = new Map(), gradeCache = new Map(), checked = new Map(), inFlight = new Map();
-  const clearCache = () => { cache.clear(); gradeCache.clear(); checked.clear(); inFlight.clear(); };
+  const cache = new Map(), gradeCache = new Map(), checked = new Map(), misses = new Map(), inFlight = new Map();
+  const clearCache = () => { cache.clear(); gradeCache.clear(); checked.clear(); misses.clear(); inFlight.clear(); };
   let S = null; // { sk, dev, box, pk, cert, tag, name, index }
 
   // `kv` resolves to { get(key) -> string | null, put(key, value) } kept by the node (the identity delegate): it survives reloads and the
@@ -100,12 +100,13 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   const where = () => app ?? { origin: `${location.protocol}//${location.host}`, path: location.pathname.replace(/[^/]*$/, '') };
   const base = () => where().origin + where().path;
 
-  async function start(sk, wait = true) {
+  async function start(sk, wait = true, discover = true) {
     if (!isSecret(sk)) fail('Unauthorized', 401);
     const [dev, box] = await Promise.all([keysOf(sk), boxKeysOf(sk)]), session = get('aula-session', null);
     if (session && session.cert.challenge.split('.')[1] !== dev.pk) fail('Unauthorized', 401); // the device key changed: sign in again
     const pk = session ? session.persona : dev.pk, idx = `aula-classes-${pk}`, name = get('aula-profile', {}).name;
     S = { sk, dev, box, pk, cert: session?.cert ?? null, tag: await appTag(where().path), name: name || pk.slice(0, 8), index: get(idx, []), save() { set(idx, this.index); } };
+    if (!discover) return;
     // a teacher's classes have derived addresses, so a new device with the same key finds them again; students rejoin with the code.
     // Resuming a known identity does not wait for it: the saved list is enough, and what is new shows up when it is found.
     const mine = S, found = (async () => {
@@ -137,7 +138,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   const classId = async i => S.pk + hex((await sha256(unhex(S.sk), enc.encode('class'), enc.encode(String(i)))).slice(0, 16)) + S.tag;
 
   // what the sign-in screen drives; the secret returned is the token the UI keeps
-  async function begin(sk, session, name) {
+  async function begin(sk, session, name, discover = true) {
     await ready;
     S = null;
     clearCache();
@@ -146,7 +147,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     if (str(name)) set('aula-profile', { name: str(name).slice(0, 100) });
     else del('aula-profile');
     del('aula-locked');
-    await start(sk);
+    await start(sk, true, discover);
     await persist();
     return sk;
   }
@@ -166,7 +167,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
       await persist();
       return sk;
     },
-    create: name => begin(newSecret(), null, name),
+    create: name => begin(newSecret(), null, name, false),
     async import(secret, name) {
       const sk = str(secret).replace(/\s/g, '').toLowerCase();
       if (!isSecret(sk)) fail('The key must be 64 hexadecimal characters.');
@@ -192,7 +193,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
       if (!Number.isFinite(proof.ts) || Math.abs(Date.now() - proof.ts) > PROOF_MAX_AGE_MS) fail('The proof is too old or the clock is off. Start again.');
       if (!(await verifyProof(proof))) fail('The Viso signature does not verify.');
       const { pk, ...cert } = proof;
-      return begin(pending.sk, { persona: pk, cert }, pending.name);
+      return begin(pending.sk, { persona: pk, cert }, pending.name, false);
     },
     backup: () => get('aula-key', null),
     async forget() { await ready; const idx = S && `aula-classes-${S.pk}`; S = null; clearCache(); [...FIXED, idx].forEach(k => k && del(k)); await persist(); },
@@ -232,11 +233,29 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
       }
       return cache.get(id);
     }
-    const st = await fetchState(id);
-    if (!st) return null;
-    checked.set(id, Date.now());
-    absorb(id, st);
-    return cache.get(id);
+    if (misses.has(id)) {
+      if (!inFlight.has(id) && Date.now() - misses.get(id) >= refreshMs) {
+        misses.set(id, Date.now());
+        fetchState(id).then(st => {
+          if (!st) return;
+          misses.delete(id);
+          checked.set(id, Date.now());
+          if (absorb(id, st)) onChange();
+        }).catch(() => {});
+      }
+      return null;
+    }
+    try {
+      const st = await fetchState(id);
+      if (!st) { misses.set(id, Date.now()); return null; }
+      misses.delete(id);
+      checked.set(id, Date.now());
+      absorb(id, st);
+      return cache.get(id);
+    } catch (e) {
+      misses.set(id, Date.now());
+      throw e;
+    }
   }
   async function write(id, items) {
     const exists = cache.has(id), st = cache.get(id) ?? { records: {} }, delta = { records: {}, updated_at: 0 };
@@ -387,6 +406,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     if (!/^[0-9a-f]{112}$/.test(id)) fail('No class with that code', 404);
     cache.delete(id);
     checked.delete(id);
+    misses.delete(id);
     inFlight.delete(id);
     const st = await load(id);
     if (!st) fail('No class with that code', 404);

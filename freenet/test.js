@@ -417,8 +417,9 @@ test('in-flight deduplication and timeout resilience for classes, work, and cach
   assert.deepEqual(classes.map(c => c.id), [c1]);
   const work = await S3('/work', 'GET', undefined, st);
   assert.deepEqual(work.map(w => w.id), [p1]);
+  assert.equal((await S3('/classes', 'GET', undefined, st)).map(c => c.id)[0], c1);
+  assert.equal(gets.get(c2), 1, 'timed-out class is negative-cached and not retried on every navigation');
   // c1 is already cached with p1, so opening p1 does not wait on or retry c2
-  const beforeC2Gets = gets.get(c2) ?? 0;
   assert.equal((await S3(`/posts/${p1}`, 'GET', undefined, st)).post.id, p1);
-  assert.equal(gets.get(c2) ?? 0, beforeC2Gets);
+  assert.equal(gets.get(c2), 1);
 });
