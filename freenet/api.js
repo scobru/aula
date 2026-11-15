@@ -1,12 +1,17 @@
 // Aula on Freenet: the server's JSON API (`api(url, method, body, token)`), answered from signed records in one contract per class.
 // Identity = a local Ed25519 key (one click, backed up by the user), or a Viso (whoiam) persona that delegates a disposable key of this device.
 // `store` is { get(id) -> state | null, push(id, delta, exists) } (net.ts on Freenet, a Map in tests). See contract/src/lib.rs for the rules.
-import { hex, unhex, newSecret, isSecret, sha256, keysOf, appTag, verifyProof } from './identity.js';
+import { hex, unhex, newSecret, isSecret, sha256, keysOf, boxKeysOf, sealBox, openBox, appTag, verifyProof } from './identity.js';
 
 const enc = new TextEncoder();
 const NA = 'Not available on Freenet yet';
 const fail = (message, status = 400) => { throw Object.assign(new Error(message), { status }); };
 const str = v => (typeof v === 'string' ? v.trim() : '');
+const csvCell = v => {
+  let s = String(v ?? '');
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; // neutralize spreadsheet formulas in user-chosen names/titles
+  return '"' + s.replace(/"/g, '""') + '"';
+};
 const msg = (id, key, r) => `aula1|${id}|${key}|${r.by}|${r.updated_at}|${r.deleted}|${r.data}`; // must match record_msg in the contract
 const J = r => { try { return JSON.parse(r.data); } catch { return {}; } };
 const rid = () => hex(crypto.getRandomValues(new Uint8Array(8)));
@@ -49,8 +54,9 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   const get = (k, d) => { try { return JSON.parse(disk.getItem(k)) ?? d; } catch { return d; } };
   const set = (k, v) => { try { disk.setItem(k, JSON.stringify(v)); } catch {} };
   const del = k => { try { disk.removeItem(k); } catch {} };
-  const cache = new Map(), checked = new Map();
-  let S = null; // { sk, dev, pk, cert, tag, name, index }
+  const cache = new Map(), gradeCache = new Map(), checked = new Map();
+  const clearCache = () => { cache.clear(); gradeCache.clear(); };
+  let S = null; // { sk, dev, box, pk, cert, tag, name, index }
 
   // `kv` resolves to { get(key) -> string | null, put(key, value) } kept by the node (the identity delegate): it survives reloads and the
   // Viso round trip even where the page has no storage. Everything the page keeps is one JSON value there (a delegate call is slow and they
@@ -96,10 +102,10 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
 
   async function start(sk, wait = true) {
     if (!isSecret(sk)) fail('Unauthorized', 401);
-    const dev = await keysOf(sk), session = get('aula-session', null);
+    const [dev, box] = await Promise.all([keysOf(sk), boxKeysOf(sk)]), session = get('aula-session', null);
     if (session && session.cert.challenge.split('.')[1] !== dev.pk) fail('Unauthorized', 401); // the device key changed: sign in again
     const pk = session ? session.persona : dev.pk, idx = `aula-classes-${pk}`, name = get('aula-profile', {}).name;
-    S = { sk, dev, pk, cert: session?.cert ?? null, tag: await appTag(where().path), name: name || pk.slice(0, 8), index: get(idx, []), save() { set(idx, this.index); } };
+    S = { sk, dev, box, pk, cert: session?.cert ?? null, tag: await appTag(where().path), name: name || pk.slice(0, 8), index: get(idx, []), save() { set(idx, this.index); } };
     // a teacher's classes have derived addresses, so a new device with the same key finds them again; students rejoin with the code.
     // Resuming a known identity does not wait for it: the saved list is enough, and what is new shows up when it is found.
     const mine = S, found = (async () => {
@@ -125,7 +131,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   async function begin(sk, session, name) {
     await ready;
     S = null;
-    cache.clear();
+    clearCache();
     set('aula-key', sk);
     session ? set('aula-session', session) : del('aula-session');
     if (str(name)) set('aula-profile', { name: str(name).slice(0, 100) });
@@ -146,7 +152,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
       const sk = get('aula-key', '');
       if (get('aula-locked', false)) del('aula-locked');
       S = null;
-      cache.clear();
+      clearCache();
       await start(sk, false);
       await persist();
       return sk;
@@ -180,7 +186,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
       return begin(pending.sk, { persona: pk, cert }, pending.name);
     },
     backup: () => get('aula-key', null),
-    async forget() { await ready; const idx = S && `aula-classes-${S.pk}`; S = null; cache.clear(); [...FIXED, idx].forEach(k => k && del(k)); await persist(); },
+    async forget() { await ready; const idx = S && `aula-classes-${S.pk}`; S = null; clearCache(); [...FIXED, idx].forEach(k => k && del(k)); await persist(); },
   };
 
   const newer = (a, b) => a.updated_at > b.updated_at || (a.updated_at === b.updated_at && a.sig > b.sig);
@@ -254,16 +260,43 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     }
     return fail('Not found', 404);
   }
-  const subOf = (id, st, pid, pk) => {
+  const gradeKey = (pid, pk) => `grade:${pid}:${pk}`;
+  const gradeAad = (id, key) => `aula-grade-v1|${id}|${key}`;
+  async function gradeOf(id, st, pid, pk, role) {
+    const key = gradeKey(pid, pk), r = st.records[key];
+    if (!r || r.deleted) return null;
+    const ck = `${id}|${key}|${S.pk}|${r.updated_at}|${r.sig}`;
+    let g = gradeCache.get(ck);
+    if (g === undefined) {
+      g = await openBox(S.box, J(r), gradeAad(id, key));
+      gradeCache.set(ck, g ?? null);
+    }
+    if (!g || (role === 'student' && !g.returned)) return null;
+    return { grade: g.grade ?? null, feedback: g.feedback ?? null, returned: g.returned ? 1 : 0 };
+  }
+  const epkOf = (st, pk) => {
+    const e = J(st.records['member:' + pk] ?? { data: '{}' }).epk;
+    return typeof e === 'string' && /^[0-9a-f]{64}$/i.test(e) ? e.toLowerCase() : null;
+  };
+  const myMemberItems = (st, role) => {
+    if (role !== 'student') return [];
+    const cur = J(st.records['member:' + S.pk] ?? { data: '{}' });
+    return cur.epk === S.box.epk ? [] : [['member:' + S.pk, { ...cur, name: cur.name || S.name, epk: S.box.epk }]];
+  };
+  const subOf = async (id, st, pid, pk, role) => {
     const r = st.records[`sub:${pid}:${pk}`];
-    return r && !r.deleted ? { id: `${pid}:${pk}`, post_id: pid, user_id: pk, student: nameOf(id, st, pk), ...J(r), grade: null, feedback: null, returned: 0, files: [], private: [] } : null;
+    if (!r || r.deleted) return null;
+    const g = await gradeOf(id, st, pid, pk, role);
+    return { id: `${pid}:${pk}`, post_id: pid, user_id: pk, student: nameOf(id, st, pk), ...J(r),
+      grade: g?.grade ?? null, feedback: g?.feedback ?? null, returned: g?.returned ?? 0, files: [], private: [] };
   };
   const commentsOf = (id, st, pid) => live(st, `cmt:${pid}:`)
     .map(([k, r]) => ({ id: k.split(':')[2], body: J(r).body, created_at: J(r).created_at, user_id: r.by, author: nameOf(id, st, r.by) }))
     .sort((a, b) => a.created_at.localeCompare(b.created_at));
-  const postRow = (id, st, [k, r], role) => {
+  const postRow = async (id, st, [k, r], role) => {
     const pid = k.slice(5), p = J(r);
-    const mine = role === 'student' && p.kind === 'assignment' ? (s => s && { submitted_at: s.submitted_at ?? null, returned: 0, grade: null })(subOf(id, st, pid, S.pk)) ?? null : undefined;
+    const s = role === 'student' && p.kind === 'assignment' ? await subOf(id, st, pid, S.pk, role) : null;
+    const mine = role === 'student' && p.kind === 'assignment' ? (s ? { submitted_at: s.submitted_at ?? null, returned: s.returned, grade: s.returned ? s.grade : null } : null) : undefined;
     return { id: pid, ...p, audience: undefined, author: nameOf(id, st, r.by), comments: live(st, `cmt:${pid}:`).length, files: [], mine };
   };
   const classRow = async id => {
@@ -273,14 +306,35 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   const publishName = async () => {
     for (const id of S.index) {
       const st = await load(id), role = st && roleOf(id, st);
-      if (role === 'teacher') await write(id, [['meta:class', { ...metaOf(st), owner: S.name }]]);
-      else if (role === 'student') await write(id, [['member:' + S.pk, { name: S.name }]]);
+      if (role === 'teacher') await write(id, [['meta:class', { ...metaOf(st), owner: S.name, epk: S.box.epk }]]);
+      else if (role === 'student') await write(id, [['member:' + S.pk, { ...J(st.records['member:' + S.pk] ?? { data: '{}' }), name: S.name, epk: S.box.epk }]]);
     }
   };
+  async function gradebook(id, st) {
+    const posts = live(st, 'post:')
+      .map(([k, r]) => ({ id: k.slice(5), ...J(r) }))
+      .filter(p => p.kind === 'assignment' || p.kind === 'quiz')
+      .sort((a, b) => (a.publish_at || a.created_at).localeCompare(b.publish_at || b.created_at))
+      .map(({ id: pid, title, kind, points }) => ({ id: pid, title, kind, points }));
+    const students = live(st, 'member:')
+      .map(([k]) => ({ id: k.slice(7), name: nameOf(id, st, k.slice(7)) }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const rows = await Promise.all(students.map(async stRow => ({
+      id: stRow.id,
+      name: stRow.name,
+      cells: await Promise.all(posts.map(async p => {
+        const sr = st.records[`sub:${p.id}:${stRow.id}`];
+        const sub = sr && !sr.deleted ? J(sr) : null;
+        const g = await gradeOf(id, st, p.id, stRow.id, 'teacher');
+        return !sub && !g ? null : { submitted: !!sub?.submitted_at, grade: g?.grade ?? null, returned: !!g?.returned };
+      })),
+    })));
+    return { posts, rows };
+  }
 
   const routes = [];
   const route = (method, p, fn) => routes.push([method, new RegExp('^' + p.replace(/:\w+/g, '([^/]+)') + '$'), fn]);
-  route('POST', '/logout', () => { S = null; cache.clear(); set('aula-locked', true); }); // the key stays in this browser: "forget" removes it
+  route('POST', '/logout', () => { S = null; clearCache(); set('aula-locked', true); }); // the key stays in this browser: "forget" removes it
   route('GET', '/me', () => ({ id: S.pk, name: S.name, username: S.pk.slice(0, 12) }));
   route('PUT', '/me', async ({ body }) => {
     const name = str(body.name);
@@ -300,7 +354,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     let i = 0;
     while (S.index.includes(await classId(i))) i++;
     const id = await classId(i);
-    await write(id, [['meta:class', { name, section: str(body.section).slice(0, 100) || null, owner: S.name }]]);
+    await write(id, [['meta:class', { name, section: str(body.section).slice(0, 100) || null, owner: S.name, epk: S.box.epk }]]);
     S.index.push(id);
     S.save();
     return { id, code: id };
@@ -314,7 +368,8 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     if (metaOf(st).archived) fail('Class is archived', 409);
     const m = st.records['member:' + S.pk];
     if (m && m.by === teacherOf(id) && m.deleted) fail('You were removed from this class', 403);
-    if (id.slice(0, 64) !== S.pk && roleOf(id, st) !== 'student') await write(id, [['member:' + S.pk, { name: S.name }]]);
+    const cur = roleOf(id, st) === 'student' ? J(m ?? { data: '{}' }) : null;
+    if (id.slice(0, 64) !== S.pk && (!cur || cur.epk !== S.box.epk)) await write(id, [['member:' + S.pk, { ...(cur || {}), name: S.name, epk: S.box.epk }]]);
     if (!S.index.includes(id)) { S.index.push(id); S.save(); }
     return { id };
   });
@@ -322,7 +377,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     const [st, role] = await need(id), m = metaOf(st), teacher = role === 'teacher';
     const people = [{ id: teacherOf(id), name: m.owner || teacherOf(id).slice(0, 8), role: 'teacher' },
       ...live(st, 'member:').map(([k]) => ({ id: k.slice(7), name: nameOf(id, st, k.slice(7)), role: 'student' })).sort((a, b) => a.name.localeCompare(b.name))];
-    const posts = live(st, 'post:').filter(([, r]) => visible(J(r), role)).map(e => postRow(id, st, e, role))
+    const posts = (await Promise.all(live(st, 'post:').filter(([, r]) => visible(J(r), role)).map(e => postRow(id, st, e, role))))
       .sort((a, b) => (b.publish_at || b.created_at).localeCompare(a.publish_at || a.created_at));
     return { class: { id, name: m.name, section: m.section ?? null, archived: m.archived ? 1 : 0, owner: teacher, ...(teacher && { code: id }) }, role, people, posts };
   });
@@ -343,16 +398,22 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
 
   route('GET', '/work', async () => {
     await Promise.all(S.index.map(load));
-    return S.index.flatMap(id => {
+    const groups = await Promise.all(S.index.map(async id => {
       const st = cache.get(id), role = st && roleOf(id, st);
       if (!role || metaOf(st).archived) return [];
-      return live(st, 'post:').filter(([, r]) => J(r).kind === 'assignment' && visible(J(r), role)).map(([k, r]) => {
-        const pid = k.slice(5), p = J(r), s = role === 'student' ? subOf(id, st, pid, S.pk) : null;
+      return Promise.all(live(st, 'post:').filter(([, r]) => J(r).kind === 'assignment' && visible(J(r), role)).map(async ([k, r]) => {
+        const pid = k.slice(5), p = J(r), s = role === 'student' ? await subOf(id, st, pid, S.pk, role) : null;
+        let to_return = 0;
+        if (role === 'teacher') {
+          const subs = live(st, `sub:${pid}:`).filter(([, x]) => J(x).submitted_at);
+          const flags = await Promise.all(subs.map(([sk]) => gradeOf(id, st, pid, sk.split(':')[2], role)));
+          to_return = flags.filter(g => !g?.returned).length;
+        }
         return { id: pid, kind: p.kind, title: p.title, due: p.due, points: p.points, class_id: id, class_name: metaOf(st).name, role,
-          submitted_at: s?.submitted_at ?? null, returned: 0, grade: null,
-          to_return: role === 'teacher' ? live(st, `sub:${pid}:`).filter(([, x]) => J(x).submitted_at).length : 0 };
-      });
-    }).sort((a, b) => (a.due ? 0 : 1) - (b.due ? 0 : 1) || (a.due ?? '').localeCompare(b.due ?? ''));
+          submitted_at: s?.submitted_at ?? null, returned: s?.returned ?? 0, grade: s?.returned ? s.grade : null, to_return };
+      }));
+    }));
+    return groups.flat().sort((a, b) => (a.due ? 0 : 1) - (b.due ? 0 : 1) || (a.due ?? '').localeCompare(b.due ?? ''));
   });
 
   route('POST', '/classes/:id/posts', async ({ params: [id], body }) => {
@@ -381,20 +442,21 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     const { id, st, role, p } = await findPost(pid), out = { post: { ...p, author: nameOf(id, st, st.records['post:' + pid].by), audience: undefined }, role, files: [], comments: commentsOf(id, st, pid), quiz: null };
     if (role === 'teacher') {
       out.students = live(st, 'member:').map(([k]) => ({ id: k.slice(7), name: nameOf(id, st, k.slice(7)) })).sort((a, b) => a.name.localeCompare(b.name));
-      out.submissions = out.students.map(s => subOf(id, st, pid, s.id)).filter(s => s?.submitted_at);
-    } else out.submission = subOf(id, st, pid, S.pk);
+      out.submissions = (await Promise.all(out.students.map(s => subOf(id, st, pid, s.id, role)))).filter(s => s?.submitted_at);
+    } else out.submission = await subOf(id, st, pid, S.pk, role);
     return out;
   });
   route('PUT', '/posts/:id/submission', async ({ params: [pid], body }) => {
     const { id, st, role, p } = await findPost(pid, true);
     if (p.kind !== 'assignment' || role !== 'student') fail('Only students can submit to assignments', 403);
+    if ((await gradeOf(id, st, pid, S.pk, role))?.returned) fail('Already returned', 409);
     const old = body.keep_date ? J(st.records[`sub:${pid}:${S.pk}`] ?? { data: '{}' }).submitted_at : null;
-    await write(id, [[`sub:${pid}:${S.pk}`, { text: str(body.text).slice(0, 20000), submitted_at: body.submit ? (old || new Date().toISOString()) : null }]]);
+    await write(id, [...myMemberItems(st, role), [`sub:${pid}:${S.pk}`, { text: str(body.text).slice(0, 20000), submitted_at: body.submit ? (old || new Date().toISOString()) : null }]]);
   });
   route('POST', '/posts/:id/comments', async ({ params: [pid], body }) => {
-    const { id } = await findPost(pid, true), text = str(body.body);
+    const { id, st, role } = await findPost(pid, true), text = str(body.body);
     if (!text) fail('Text required');
-    await write(id, [[`cmt:${pid}:${rid()}`, { body: text.slice(0, 5000), created_at: new Date().toISOString() }]]);
+    await write(id, [...myMemberItems(st, role), [`cmt:${pid}:${rid()}`, { body: text.slice(0, 5000), created_at: new Date().toISOString() }]]);
   });
   route('DELETE', '/comments/:id', async ({ params: [cid] }) => {
     await Promise.all(S.index.map(load));
@@ -407,9 +469,57 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     }
     fail('Not found', 404);
   });
-  // grades, returns, private comments, quizzes, files and co-teachers need encryption or chunking first
-  for (const [m, p] of [['PUT', '/submissions/:id/grade'], ['POST', '/posts/:id/return'], ['POST', '/posts/:id/private'], ['POST', '/posts/:id/quiz'], ['GET', '/classes/:id/grades'],
-    ['GET', '/classes/:id/grades.csv'], ['POST', '/classes/:id/members/:uid/reset'], ['POST', '/links'], ['POST', '/files']]) route(m, p, () => fail(NA));
+  route('PUT', '/submissions/:id/grade', async ({ params: [sid], body }) => {
+    const sep = sid.indexOf(':');
+    if (sep <= 0) fail('Not found', 404);
+    const pid = sid.slice(0, sep), pk = sid.slice(sep + 1);
+    const { id, st, role, p } = await findPost(pid, true);
+    if (role !== 'teacher') fail('Teachers only', 403);
+    const sub = st.records[`sub:${pid}:${pk}`];
+    if (p.kind !== 'assignment' || !sub || sub.deleted) fail('Not found', 404);
+    const grade = body.grade == null || body.grade === '' ? null : Number(body.grade);
+    if (grade !== null && !(Number.isFinite(grade) && grade >= 0 && (p.points == null || grade <= p.points))) fail('Invalid grade');
+    const feedback = str(body.feedback).slice(0, 5000) || null, ret = body.return ? 1 : 0;
+    const recipients = [S.box.epk];
+    if (ret) {
+      const sEpk = epkOf(st, pk);
+      if (!sEpk) fail('This student must sign in again before grades can be returned to them');
+      recipients.push(sEpk);
+    }
+    const key = gradeKey(pid, pk);
+    await write(id, [[key, await sealBox(recipients, { grade, feedback, returned: ret }, gradeAad(id, key))]]);
+  });
+  route('POST', '/posts/:id/return', async ({ params: [pid] }) => {
+    const { id, st, role, p } = await findPost(pid, true);
+    if (role !== 'teacher') fail('Teachers only', 403);
+    if (p.kind !== 'assignment') fail('Not found', 404);
+    const items = [];
+    for (const [k, r] of live(st, `sub:${pid}:`)) {
+      if (!J(r).submitted_at) continue;
+      const pk = k.split(':')[2], g = await gradeOf(id, st, pid, pk, role);
+      if (!g || g.grade === null || g.returned) continue;
+      const sEpk = epkOf(st, pk);
+      if (!sEpk) fail('This student must sign in again before grades can be returned to them');
+      const key = gradeKey(pid, pk);
+      items.push([key, await sealBox([S.box.epk, sEpk], { grade: g.grade, feedback: g.feedback ?? null, returned: 1 }, gradeAad(id, key))]);
+    }
+    if (items.length) await write(id, items);
+    return { returned: items.length };
+  });
+  route('GET', '/classes/:id/grades', async ({ params: [id] }) => {
+    const [st] = await need(id, 'teacher');
+    return gradebook(id, st);
+  });
+  route('GET', '/classes/:id/grades.csv', async ({ params: [id] }) => {
+    const [st] = await need(id, 'teacher');
+    const g = await gradebook(id, st);
+    const lines = [['Student', ...g.posts.map(p => p.points != null ? `${p.title} (${p.points})` : p.title)],
+      ...g.rows.map(r => [r.name, ...r.cells.map(c => !c ? '' : c.grade != null ? c.grade : c.submitted ? 'turned in' : '')])];
+    return lines.map(l => l.map(csvCell).join(',')).join('\r\n') + '\r\n';
+  });
+  // private comments, quizzes, files and co-teachers need chunking or secret-sharing first
+  for (const [m, p] of [['POST', '/posts/:id/private'], ['POST', '/posts/:id/quiz'],
+    ['POST', '/classes/:id/members/:uid/reset'], ['POST', '/links'], ['POST', '/files']]) route(m, p, () => fail(NA));
 
   const api = async function (url, method = 'GET', body = {}, token = '') {
     await ready;
@@ -423,6 +533,6 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   };
   api.id = identity;
   api.ready = ready;
-  api.features = { quiz: false, files: false, links: false, grades: false, privateComments: false, audience: false, resetPassword: false, deleteClass: false };
+  api.features = { quiz: false, files: false, links: false, grades: true, privateComments: false, audience: false, resetPassword: false, deleteClass: false };
   return api;
 }

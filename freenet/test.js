@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApi } from './api.js';
-import { connectMessage, hex, keysOf, unhex, verifyProof } from './identity.js';
+import { boxKeysOf, connectMessage, hex, keysOf, openBox, unhex, verifyProof } from './identity.js';
 
 const APP = { origin: 'http://127.0.0.1:7509', path: '/v1/contract/web/AulaApp/' };
 const subtle = crypto.subtle;
@@ -79,7 +79,8 @@ test('class flow with local keys: create, join, post, submit, comment, remove', 
   await T(`/comments/${tp.comments[0].id}`, 'DELETE', undefined, tt);
   assert.equal((await T(`/posts/${hw}`, 'GET', undefined, tt)).comments.length, 0);
 
-  await assert.rejects(T(`/submissions/x/grade`, 'PUT', {}, tt), /Freenet/);
+  await assert.rejects(T(`/submissions/x/grade`, 'PUT', {}, tt), /Not found/);
+  await assert.rejects(T(`/posts/${hw}/private`, 'POST', {}, tt), /Freenet/);
   await assert.rejects(T(`/classes/${id}/posts`, 'POST', { kind: 'quiz', title: 'q' }, tt), /Freenet/);
 
   await T(`/classes/${id}/members/${(await S('/me', 'GET', undefined, st)).id}`, 'DELETE', undefined, tt);
@@ -285,4 +286,91 @@ test('banned rejoin rejected, archived blocks comment delete, import clears old 
   const third = await client(store).id.create('Third');
   const imported = await M.id.import(third, '');
   assert.notEqual((await M('/me', 'GET', undefined, imported)).name, 'First Name');
+});
+
+test('encrypted grades: draft hidden, return unlocks for student only, gradebook, CSV, lock, key import', async () => {
+  const store = memoryStore(), T = client(store), S1 = client(store), S2 = client(store);
+  assert.equal(T.features.grades, true);
+  const tt = await T.id.create('Prof'), s1 = await S1.id.create('Anna'), s2 = await S2.id.create('=cmd');
+  const { id, code } = await T('/classes', 'POST', { name: 'Physics' }, tt);
+  const hw = (await T(`/classes/${id}/posts`, 'POST', { kind: 'assignment', title: 'Lab 1', points: 10 }, tt)).id;
+  await S1('/join', 'POST', { code }, s1);
+  await S2('/join', 'POST', { code }, s2);
+  await S1(`/posts/${hw}/submission`, 'PUT', { text: 'Anna work', submit: true }, s1);
+  await S2(`/posts/${hw}/submission`, 'PUT', { text: 'Other work', submit: true }, s2);
+
+  await T(`/posts/${hw}`, 'GET', undefined, tt);
+  await settle();
+  const tp = await T(`/posts/${hw}`, 'GET', undefined, tt);
+  const annSub = tp.submissions.find(x => x.student === 'Anna');
+  const otherSub = tp.submissions.find(x => x.student === '=cmd');
+
+  // validation & authorization
+  await assert.rejects(S1(`/submissions/${annSub.id}/grade`, 'PUT', { grade: 8 }, s1), /Teachers only/);
+  await assert.rejects(T(`/submissions/${annSub.id}/grade`, 'PUT', { grade: 11 }, tt), /Invalid grade/);
+  await assert.rejects(T(`/submissions/${annSub.id}/grade`, 'PUT', { grade: -1 }, tt), /Invalid grade/);
+
+  // draft grade: encrypted only for teacher
+  await T(`/submissions/${annSub.id}/grade`, 'PUT', { grade: 9, feedback: 'secret draft note', return: false }, tt);
+  const rawDraft = store.nets.get(id).records[`grade:${hw}:${annSub.user_id}`];
+  assert.equal(rawDraft.data.includes('secret draft note'), false, 'grade payload is encrypted on the contract');
+  assert.equal(await openBox(await boxKeysOf(s1), JSON.parse(rawDraft.data), `aula-grade-v1|${id}|grade:${hw}:${annSub.user_id}`), null, 'student cannot decrypt draft grade');
+
+  await S1(`/posts/${hw}`, 'GET', undefined, s1);
+  await settle();
+  let mine = (await S1(`/posts/${hw}`, 'GET', undefined, s1)).submission;
+  assert.deepEqual([mine.grade, mine.feedback, mine.returned], [null, null, 0]);
+  await S1(`/posts/${hw}/submission`, 'PUT', { text: 'Anna work v2', submit: true }, s1); // still editable before return
+
+  // grade second student as draft, then return all graded
+  await T(`/submissions/${otherSub.id}/grade`, 'PUT', { grade: 7, feedback: 'ok' }, tt);
+  assert.equal((await T('/work', 'GET', undefined, tt))[0].to_return, 2);
+  assert.deepEqual(await T(`/posts/${hw}/return`, 'POST', {}, tt), { returned: 2 });
+  assert.equal((await T('/work', 'GET', undefined, tt))[0].to_return, 0);
+
+  // another student still cannot decrypt Anna's returned grade
+  const rawReturned = store.nets.get(id).records[`grade:${hw}:${annSub.user_id}`];
+  assert.equal(await openBox(await boxKeysOf(s2), JSON.parse(rawReturned.data), `aula-grade-v1|${id}|grade:${hw}:${annSub.user_id}`), null);
+
+  // Anna sees her returned grade in post, class view, and /work, and cannot edit submission anymore
+  await S1(`/posts/${hw}`, 'GET', undefined, s1);
+  await settle();
+  mine = (await S1(`/posts/${hw}`, 'GET', undefined, s1)).submission;
+  assert.deepEqual([mine.grade, mine.feedback, mine.returned], [9, 'secret draft note', 1]);
+  assert.equal((await S1(`/classes/${id}`, 'GET', undefined, s1)).posts[0].mine.grade, 9);
+  assert.equal((await S1('/work', 'GET', undefined, s1))[0].grade, 9);
+  await assert.rejects(S1(`/posts/${hw}/submission`, 'PUT', { text: 'tamper', submit: true }, s1), /Already returned/);
+
+  // gradebook & CSV formula neutralization (teacher only)
+  await assert.rejects(S1(`/classes/${id}/grades`, 'GET', undefined, s1), /Teachers only/);
+  const book = await T(`/classes/${id}/grades`, 'GET', undefined, tt);
+  assert.equal(book.posts.length, 1);
+  assert.equal(book.rows.find(r => r.name === 'Anna').cells[0].grade, 9);
+  const csv = await T(`/classes/${id}/grades.csv`, 'GET', undefined, tt);
+  assert.match(csv, /^"Student","Lab 1 \(10\)"/);
+  assert.match(csv, /"'=cmd","7"/);
+
+  // teacher importing the key on a fresh device can decrypt grades
+  const T2 = client(store);
+  const tt2 = await T2.id.import(tt);
+  const book2 = await T2(`/classes/${id}/grades`, 'GET', undefined, tt2);
+  assert.equal(book2.rows.find(r => r.name === 'Anna').cells[0].grade, 9);
+});
+
+test('Viso teacher and Viso student can grade and return encrypted grades', async () => {
+  const store = memoryStore(), T = client(store), S = client(store);
+  const tt = await T.id.finishViso((await viso(T, 'Prof V')).query);
+  const st = await S.id.finishViso((await viso(S, 'Stud V')).query);
+  const { id, code } = await T('/classes', 'POST', { name: 'Viso Grades' }, tt);
+  const hw = (await T(`/classes/${id}/posts`, 'POST', { kind: 'assignment', title: 'Essay', points: 20 }, tt)).id;
+  await S('/join', 'POST', { code }, st);
+  await S(`/posts/${hw}/submission`, 'PUT', { text: 'My essay', submit: true }, st);
+  await T(`/posts/${hw}`, 'GET', undefined, tt);
+  await settle();
+  const sid = (await T(`/posts/${hw}`, 'GET', undefined, tt)).submissions[0].id;
+  await T(`/submissions/${sid}/grade`, 'PUT', { grade: 18, feedback: 'well done', return: true }, tt);
+  await S(`/posts/${hw}`, 'GET', undefined, st);
+  await settle();
+  const mine = (await S(`/posts/${hw}`, 'GET', undefined, st)).submission;
+  assert.deepEqual([mine.grade, mine.feedback, mine.returned], [18, 'well done', 1]);
 });

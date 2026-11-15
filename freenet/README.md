@@ -32,11 +32,11 @@ The contract serves `index.html`, so `web/index.html` (the server page, absolute
 
 ## What works
 
-Create a class, join with the code, announcements, assignments, materials, submissions, class comments, remove/leave, archive, to-do and calendar, UI in English and Italian.
+Create a class, join with the code, announcements, assignments, materials, submissions, encrypted grades and returning work (plus CSV export), class comments, remove/leave, archive, to-do and calendar, UI in English and Italian.
 
 ## What does not (yet)
 
-- **No privacy inside a class**: anyone who knows the class code can read every record, including other students' submissions. Grades, returning work and private comments need encryption to the recipient first, so they are disabled, as are quizzes (the answer key), selected-student posts, files and co-teachers.
+- **No privacy for class content**: anyone who knows the class code can read posts, class comments and other students' submissions. Grades and feedback are encrypted per recipient (teacher + student once returned), while private comments, quizzes (the answer key), selected-student posts, files, links and co-teachers remain disabled until chunking / secret-sharing is added.
 - **Removing a student does not revoke what they already read**, and cannot be undone by them (the teacher's removal is final).
 - **A student's classes are remembered in that browser only**: on a new device, rejoin with the code. A teacher's classes are found again from the key.
 - Not tried against a real Freenet node or the real Viso site: the contract is tested in Rust, the adapter against an in-memory store with a stand-in for Viso, and records signed by the browser code (direct and delegated) are accepted by the contract. The WebSocket part and the delegate plumbing (`net.ts`) follow Orto and FreeNames, and so does the Viso redirect round trip: all untested.

@@ -48,10 +48,18 @@ export async function upload(postId, file) {
 
 // downloads need the auth header, so fetch a blob instead of linking
 export async function save(url, name) {
-  if (globalThis.AULA_API) return alert(t('Not available on Freenet yet'));
-  const r = await fetch('/api' + url, { headers: auth() });
-  if (!r.ok) return alert(t('Download failed'));
-  const a = h('a', { href: URL.createObjectURL(await r.blob()), download: name });
+  let blob;
+  if (globalThis.AULA_API) {
+    try {
+      const data = await api(url);
+      blob = data instanceof Blob ? data : new Blob([data], { type: 'text/csv;charset=utf-8' });
+    } catch (e) { return alert(t(e.message)); }
+  } else {
+    const r = await fetch('/api' + url, { headers: auth() });
+    if (!r.ok) return alert(t('Download failed'));
+    blob = await r.blob();
+  }
+  const a = h('a', { href: URL.createObjectURL(blob), download: name });
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }

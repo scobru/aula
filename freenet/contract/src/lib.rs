@@ -7,9 +7,9 @@
 //! `by` is either the signing key itself, or a Viso (whoiam) persona with a `cert` that delegates a disposable app key
 //! for the app at the path the tag names; the app key then signs. So teachers and students can use either kind of identity.
 //! Who may write which key:
-//!   meta:class, post:<id>              teacher only
-//!   member:<pk>                        <pk> itself (join / leave) or the teacher (add / remove); a teacher tombstone is final
-//!   sub:<post>:<pk>, cmt:<post>:<id>   an active member (sub: only for its own <pk>); a comment is replaced only by its author or the teacher
+//!   meta:class, post:<id>, grade:<post>:<pk>   teacher only
+//!   member:<pk>                                <pk> itself (join / leave) or the teacher (add / remove); a teacher tombstone is final
+//!   sub:<post>:<pk>, cmt:<post>:<id>           an active member (sub: only for its own <pk>); a comment is replaced only by its author or the teacher
 //! Merge is last-write-wins per record, ordered by (updated_at, signature). Anything else is rejected.
 //! Limits: `updated_at` is client time (no clock in a contract) and records are readable by anyone who knows the address.
 
@@ -115,6 +115,7 @@ fn check_record(params: &str, key: &str, r: &Record) -> R<()> {
     let parts: Vec<&str> = key.split(':').collect();
     let ok = match parts.as_slice() {
         ["meta", "class"] | ["post", _] => r.by == teacher,
+        ["grade", _, pk] => is_pk(pk) && r.by == teacher,
         ["member", pk] => is_pk(pk) && (r.by == *pk || r.by == teacher),
         ["sub", _, pk] => is_pk(pk) && r.by == *pk,
         ["cmt", _, _] => true, // membership is checked on merge
@@ -299,7 +300,18 @@ mod tests {
         let p = params(&t);
         assert!(put(&p, ClassState::default(), vec![rec(&s, &p, "post:a1", "x", 1, false)]).is_err());
         assert!(put(&p, ClassState::default(), vec![rec(&s, &p, "meta:class", "x", 1, false)]).is_err());
-        assert!(put(&p, ClassState::default(), vec![rec(&s, &p, "grade:a1:x", "x", 1, false)]).is_err(), "unknown kinds are rejected");
+        assert!(put(&p, ClassState::default(), vec![rec(&s, &p, "other:a1:x", "x", 1, false)]).is_err(), "unknown kinds are rejected");
+    }
+
+    #[test]
+    fn only_teacher_writes_grades() {
+        let (t, s) = (sk(1), sk(2));
+        let p = params(&t);
+        let gk = format!("grade:a1:{}", pk(&s));
+        assert!(put(&p, ClassState::default(), vec![rec(&s, &p, &gk, "x", 1, false)]).is_err());
+        assert!(put(&p, ClassState::default(), vec![rec(&t, &p, "grade:a1:x", "x", 1, false)]).is_err());
+        let c = put(&p, ClassState::default(), vec![rec(&t, &p, &gk, "{\"v\":1}", 2, false)]).unwrap();
+        assert_eq!(c.records[&gk].data, "{\"v\":1}");
     }
 
     #[test]
