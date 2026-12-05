@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApi } from './api.js';
-import { boxKeysOf, connectMessage, hex, keysOf, openBox, unhex, verifyProof } from './identity.js';
+import { boxKeysOf, connectMessage, hex, keysOf, openBox, sealBox, unhex, verifyProof } from './identity.js';
 
 const APP = { origin: 'http://127.0.0.1:7509', path: '/v1/contract/web/AulaApp/' };
 const subtle = crypto.subtle;
@@ -316,7 +316,10 @@ test('encrypted grades: draft hidden, return unlocks for student only, gradebook
   await T(`/submissions/${annSub.id}/grade`, 'PUT', { grade: 9, feedback: 'secret draft note', return: false }, tt);
   const rawDraft = store.nets.get(id).records[`grade:${hw}:${annSub.user_id}`];
   assert.equal(rawDraft.data.includes('secret draft note'), false, 'grade payload is encrypted on the contract');
-  assert.equal(await openBox(await boxKeysOf(s1), JSON.parse(rawDraft.data), `aula-grade-v1|${id}|grade:${hw}:${annSub.user_id}`), null, 'student cannot decrypt draft grade');
+  const parsedDraft = JSON.parse(rawDraft.data);
+  assert.equal(parsedDraft.v, 2, 'new grade boxes use hybrid X25519 + ML-KEM-768 v2');
+  assert.ok(Object.values(parsedDraft.keys)[0].kct, 'teacher entry carries ML-KEM-768 ciphertext');
+  assert.equal(await openBox(await boxKeysOf(s1), parsedDraft, `aula-grade-v1|${id}|grade:${hw}:${annSub.user_id}`), null, 'student cannot decrypt draft grade');
 
   await S1(`/posts/${hw}`, 'GET', undefined, s1);
   await settle();
@@ -422,4 +425,41 @@ test('in-flight deduplication and timeout resilience for classes, work, and cach
   // c1 is already cached with p1, so opening p1 does not wait on or retry c2
   assert.equal((await S3(`/posts/${p1}`, 'GET', undefined, st)).post.id, p1);
   assert.equal(gets.get(c2), 1);
+});
+
+test('sealBox / openBox supports hybrid ML-KEM-768 v2, legacy v1, and mixed recipients', async () => {
+  const a = await boxKeysOf('11'.repeat(32));
+  const b = await boxKeysOf('22'.repeat(32));
+  const c = await boxKeysOf('33'.repeat(32));
+  assert.equal((await boxKeysOf('11'.repeat(32))).kek, a.kek, 'ML-KEM-768 key derivation is deterministic');
+
+  // v2 hybrid
+  const v2 = await sealBox([{ epk: a.epk, kek: a.kek }, { epk: b.epk, kek: b.kek }], { grade: 10 }, 'aad-1');
+  assert.equal(v2.v, 2);
+  assert.deepEqual(await openBox(a, v2, 'aad-1'), { grade: 10 });
+  assert.deepEqual(await openBox(b, v2, 'aad-1'), { grade: 10 });
+  assert.equal(await openBox(c, v2, 'aad-1'), null);
+  assert.equal(await openBox(a, v2, 'wrong-aad'), null);
+
+  // Tampering or stripping kct fails decryption
+  const badKct = structuredClone(v2);
+  badKct.keys[a.epk].kct = (badKct.keys[a.epk].kct[0] === 'A' ? 'B' : 'A') + badKct.keys[a.epk].kct.slice(1);
+  assert.equal(await openBox(a, badKct, 'aad-1'), null);
+  const stripped = structuredClone(v2);
+  delete stripped.keys[a.epk].kct;
+  assert.equal(await openBox(a, stripped, 'aad-1'), null);
+
+  // Legacy v1 X25519 still works
+  const v1 = await sealBox([a.epk], { legacy: true }, 'aad-v1');
+  assert.equal(v1.v, 1);
+  assert.equal(v1.keys[a.epk].kct, undefined);
+  assert.deepEqual(await openBox(a, v1, 'aad-v1'), { legacy: true });
+
+  // Mixed recipients: hybrid a + legacy b
+  const mixed = await sealBox([{ epk: a.epk, kek: a.kek }, b.epk], { mixed: 42 }, 'aad-mix');
+  assert.equal(mixed.v, 2);
+  assert.ok(mixed.keys[a.epk].kct);
+  assert.equal(mixed.keys[b.epk].kct, undefined);
+  assert.deepEqual(await openBox(a, mixed, 'aad-mix'), { mixed: 42 });
+  assert.deepEqual(await openBox(b, mixed, 'aad-mix'), { mixed: 42 });
 });

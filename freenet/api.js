@@ -1,7 +1,7 @@
 // Aula on Freenet: the server's JSON API (`api(url, method, body, token)`), answered from signed records in one contract per class.
 // Identity = a local Ed25519 key (one click, backed up by the user), or a Viso (whoiam) persona that delegates a disposable key of this device.
 // `store` is { get(id) -> state | null, push(id, delta, exists) } (net.ts on Freenet, a Map in tests). See contract/src/lib.rs for the rules.
-import { hex, unhex, newSecret, isSecret, sha256, keysOf, boxKeysOf, sealBox, openBox, appTag, verifyProof } from './identity.js';
+import { hex, unhex, newSecret, isSecret, isKek, sha256, keysOf, boxKeysOf, sealBox, openBox, appTag, verifyProof } from './identity.js';
 
 const enc = new TextEncoder();
 const NA = 'Not available on Freenet yet';
@@ -315,14 +315,19 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     if (!g || (role === 'student' && !g.returned)) return null;
     return { grade: g.grade ?? null, feedback: g.feedback ?? null, returned: g.returned ? 1 : 0 };
   }
-  const epkOf = (st, pk) => {
-    const e = J(st.records['member:' + pk] ?? { data: '{}' }).epk;
-    return typeof e === 'string' && /^[0-9a-f]{64}$/i.test(e) ? e.toLowerCase() : null;
+  const recipientOf = (st, pk) => {
+    const rec = J(st.records['member:' + pk] ?? { data: '{}' });
+    const e = rec.epk;
+    if (typeof e !== 'string' || !/^[0-9a-f]{64}$/i.test(e)) return null;
+    return { epk: e.toLowerCase(), kek: isKek(rec.kek) ? rec.kek : null };
   };
+  const selfRecipient = () => ({ epk: S.box.epk, kek: S.box.kek });
   const myMemberItems = (st, role) => {
     if (role !== 'student') return [];
     const cur = J(st.records['member:' + S.pk] ?? { data: '{}' });
-    return cur.epk === S.box.epk ? [] : [['member:' + S.pk, { ...cur, name: cur.name || S.name, epk: S.box.epk }]];
+    return cur.epk === S.box.epk && cur.kek === S.box.kek
+      ? []
+      : [['member:' + S.pk, { ...cur, name: cur.name || S.name, epk: S.box.epk, kek: S.box.kek }]];
   };
   const subOf = async (id, st, pid, pk, role) => {
     const r = st.records[`sub:${pid}:${pk}`];
@@ -348,8 +353,8 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   const publishName = async () => {
     for (const id of S.index) {
       const st = await load(id), role = st && roleOf(id, st);
-      if (role === 'teacher') await write(id, [['meta:class', { ...metaOf(st), owner: S.name, epk: S.box.epk }]]);
-      else if (role === 'student') await write(id, [['member:' + S.pk, { ...J(st.records['member:' + S.pk] ?? { data: '{}' }), name: S.name, epk: S.box.epk }]]);
+      if (role === 'teacher') await write(id, [['meta:class', { ...metaOf(st), owner: S.name, epk: S.box.epk, kek: S.box.kek }]]);
+      else if (role === 'student') await write(id, [['member:' + S.pk, { ...J(st.records['member:' + S.pk] ?? { data: '{}' }), name: S.name, epk: S.box.epk, kek: S.box.kek }]]);
     }
   };
   async function gradebook(id, st) {
@@ -396,7 +401,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     let i = 0;
     while (S.index.includes(await classId(i))) i++;
     const id = await classId(i);
-    await write(id, [['meta:class', { name, section: str(body.section).slice(0, 100) || null, owner: S.name, epk: S.box.epk }]]);
+    await write(id, [['meta:class', { name, section: str(body.section).slice(0, 100) || null, owner: S.name, epk: S.box.epk, kek: S.box.kek }]]);
     S.index.push(id);
     S.save();
     return { id, code: id };
@@ -414,7 +419,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     const m = st.records['member:' + S.pk];
     if (m && m.by === teacherOf(id) && m.deleted) fail('You were removed from this class', 403);
     const cur = roleOf(id, st) === 'student' ? J(m ?? { data: '{}' }) : null;
-    if (id.slice(0, 64) !== S.pk && (!cur || cur.epk !== S.box.epk)) await write(id, [['member:' + S.pk, { ...(cur || {}), name: S.name, epk: S.box.epk }]]);
+    if (id.slice(0, 64) !== S.pk && (!cur || cur.epk !== S.box.epk || cur.kek !== S.box.kek)) await write(id, [['member:' + S.pk, { ...(cur || {}), name: S.name, epk: S.box.epk, kek: S.box.kek }]]);
     if (!S.index.includes(id)) { S.index.push(id); S.save(); }
     return { id };
   });
@@ -525,11 +530,11 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
     const grade = body.grade == null || body.grade === '' ? null : Number(body.grade);
     if (grade !== null && !(Number.isFinite(grade) && grade >= 0 && (p.points == null || grade <= p.points))) fail('Invalid grade');
     const feedback = str(body.feedback).slice(0, 5000) || null, ret = body.return ? 1 : 0;
-    const recipients = [S.box.epk];
+    const recipients = [selfRecipient()];
     if (ret) {
-      const sEpk = epkOf(st, pk);
-      if (!sEpk) fail('This student must sign in again before grades can be returned to them');
-      recipients.push(sEpk);
+      const sRec = recipientOf(st, pk);
+      if (!sRec) fail('This student must sign in again before grades can be returned to them');
+      recipients.push(sRec);
     }
     const key = gradeKey(pid, pk);
     await write(id, [[key, await sealBox(recipients, { grade, feedback, returned: ret }, gradeAad(id, key))]]);
@@ -543,10 +548,10 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
       if (!J(r).submitted_at) continue;
       const pk = k.split(':')[2], g = await gradeOf(id, st, pid, pk, role);
       if (!g || g.grade === null || g.returned) continue;
-      const sEpk = epkOf(st, pk);
-      if (!sEpk) fail('This student must sign in again before grades can be returned to them');
+      const sRec = recipientOf(st, pk);
+      if (!sRec) fail('This student must sign in again before grades can be returned to them');
       const key = gradeKey(pid, pk);
-      items.push([key, await sealBox([S.box.epk, sEpk], { grade: g.grade, feedback: g.feedback ?? null, returned: 1 }, gradeAad(id, key))]);
+      items.push([key, await sealBox([selfRecipient(), sRec], { grade: g.grade, feedback: g.feedback ?? null, returned: 1 }, gradeAad(id, key))]);
     }
     if (items.length) await write(id, items);
     return { returned: items.length };
