@@ -8,11 +8,14 @@ try { state.token = localStorage.getItem('aula') || ''; } catch {}
 export const h = (tag, p = {}, ...kids) => {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(p)) k.startsWith('on') ? e.addEventListener(k.slice(2), v) : k === 'class' ? (e.className = v) : k.includes('-') ? e.setAttribute(k, v) : (e[k] = v);
+  // a Freenet node turns every link click into a reload of the page unless told not to; in-page routes need no reload
+  if (tag === 'a' && typeof p.href === 'string' && p.href[0] === '#') e.setAttribute('data-freenet-no-intercept', '1');
   if (e.placeholder && !e.getAttribute('aria-label')) e.setAttribute('aria-label', e.placeholder);
   e.append(...kids.flat(Infinity).filter(x => x != null && x !== false));
   return e;
 };
 export const rerender = () => dispatchEvent(new Event('hashchange'));
+export const has = feat => globalThis.AULA_API?.features?.[feat] ?? true;
 export const safe = fn => async (...a) => { try { await fn(...a); } catch (e) { alert(t(e.message)); } };
 export const iso = el => (el.value ? new Date(el.value).toISOString() : null);
 
@@ -23,6 +26,11 @@ export function setToken(v) {
 const auth = () => (state.token ? { Authorization: 'Bearer ' + state.token } : {});
 
 export async function api(url, method = 'GET', body) {
+  // freenet/net.ts installs an in-browser implementation of this API (no server)
+  if (globalThis.AULA_API) {
+    try { return await globalThis.AULA_API(url, method, body, state.token); }
+    catch (e) { if (e.status === 401 && state.token) { setToken(''); rerender(); } throw e; }
+  }
   const r = await fetch('/api' + url, { method, headers: { ...auth(), ...(body && { 'Content-Type': 'application/json' }) }, body: body && JSON.stringify(body) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
@@ -33,15 +41,25 @@ export async function api(url, method = 'GET', body) {
 }
 
 export async function upload(postId, file) {
+  if (globalThis.AULA_API) return api(`/files?post=${postId}&name=${encodeURIComponent(file.name)}`, 'POST', file);
   const r = await fetch(`/api/files?post=${postId}&name=${encodeURIComponent(file.name)}`, { method: 'POST', headers: auth(), body: file });
   if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
 }
 
 // downloads need the auth header, so fetch a blob instead of linking
 export async function save(url, name) {
-  const r = await fetch('/api' + url, { headers: auth() });
-  if (!r.ok) return alert(t('Download failed'));
-  const a = h('a', { href: URL.createObjectURL(await r.blob()), download: name });
+  let blob;
+  if (globalThis.AULA_API) {
+    try {
+      const data = await api(url);
+      blob = data instanceof Blob ? data : new Blob([data], { type: 'text/csv;charset=utf-8' });
+    } catch (e) { return alert(t(e.message)); }
+  } else {
+    const r = await fetch('/api' + url, { headers: auth() });
+    if (!r.ok) return alert(t('Download failed'));
+    blob = await r.blob();
+  }
+  const a = h('a', { href: URL.createObjectURL(blob), download: name });
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }

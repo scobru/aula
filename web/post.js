@@ -1,5 +1,5 @@
 // A single post: instructions, class comments, the student's work, the teacher's grading.
-import { state, h, icon, api, safe, iso, upload, rerender, avatar, menu, attachment, field, dot, bar, audiencePicker, askLink, KIND_ICON } from './lib.js';
+import { state, h, icon, api, has, safe, iso, upload, rerender, avatar, menu, attachment, field, dot, bar, audiencePicker, askLink, KIND_ICON } from './lib.js';
 import { t, short, shortDay, local } from './i18n.js';
 
 const KIND = { announcement: 'Announcement', assignment: 'Assignment', quiz: 'Quiz', material: 'Material' };
@@ -26,8 +26,8 @@ function editForm(p, students) {
   const due = h('input', { type: 'datetime-local', value: local(p.due) }), pts = h('input', { type: 'number', min: 0, value: p.points ?? '' }), pub = h('input', { type: 'datetime-local', value: local(p.publish_at) });
   const aud = audiencePicker(students, p.audience);
   return h('div', { class: 'card' }, p.kind !== 'announcement' ? title : null, text, topic, p.kind === 'assignment' || p.kind === 'quiz' ? field(t('Due'), due) : null,
-    p.kind === 'assignment' ? field(t('Points'), pts) : null, field(t('Publish later'), pub), aud.el,
-    h('div', { class: 'actions' }, h('button', { class: 'pill', onclick: safe(async () => { await api('/posts/' + p.id, 'PATCH', { title: title.value, body: text.value, topic: topic.value, due: iso(due), points: pts.value === '' ? null : +pts.value, publish_at: iso(pub), audience: aud.value() }); rerender(); }) }, t('Save'))));
+    p.kind === 'assignment' ? field(t('Points'), pts) : null, field(t('Publish later'), pub), has('audience') ? aud.el : null,
+    h('div', { class: 'actions' }, h('button', { class: 'pill', onclick: safe(async () => { await api('/posts/' + p.id, 'PATCH', { title: title.value, body: text.value, topic: topic.value, due: iso(due), points: pts.value === '' ? null : +pts.value, publish_at: iso(pub), audience: has('audience') ? aud.value() : undefined }); rerender(); }) }, t('Save'))));
 }
 
 function yourWork(d, pid) {
@@ -35,17 +35,17 @@ function yourWork(d, pid) {
   const text = h('textarea', { rows: 5, placeholder: t('Your answer'), value: s?.text ?? '', disabled: locked });
   const saveWork = submit => safe(async () => { await api(`/posts/${pid}/submission`, 'PUT', { text: text.value, submit }); rerender(); });
   // attaching re-renders the page, so keep what the student has typed first (without changing turned-in state)
-  const keepText = () => api(`/posts/${pid}/submission`, 'PUT', { text: text.value, submit: !!s?.submitted_at });
+  const keepText = () => api(`/posts/${pid}/submission`, 'PUT', { text: text.value, submit: !!s?.submitted_at, keep_date: true });
   const pick = h('input', { type: 'file', multiple: true, hidden: true, onchange: safe(async () => { await keepText(); for (const f of pick.files) await upload(pid, f); rerender(); }) });
   return h('div', { class: 'card work' },
     h('div', { class: 'row' }, h('h3', { class: 'grow' }, t('Your work')), h('small', { class: late ? 'err' : '' }, locked ? t('Returned') : s?.submitted_at ? t('Turned in') : late ? t('Missing') : t('Assigned'))),
     locked && s.grade != null ? h('p', {}, h('b', {}, t('Grade: {g}', { g: s.grade }) + (p.points != null ? ' / ' + p.points : '')), s.feedback && ' — ' + s.feedback) : null,
     text, (s?.files ?? []).map(f => attachment(f, locked ? null : rerender)),
-    !locked ? h('div', {}, pick, h('button', { class: 'pill outline wide', onclick: () => pick.click() }, icon('add', 20), t('Add file')),
-      h('button', { class: 'pill outline wide', onclick: () => askLink(async l => { await keepText(); await api('/links', 'POST', { post: pid, ...l }); rerender(); }) }, icon('add', 20), t('Add link')),
+    !locked ? h('div', {}, has('files') ? [pick, h('button', { class: 'pill outline wide', onclick: () => pick.click() }, icon('add', 20), t('Add file'))] : null,
+      has('links') ? h('button', { class: 'pill outline wide', onclick: () => askLink(async l => { await keepText(); await api('/links', 'POST', { post: pid, ...l }); rerender(); }) }, icon('add', 20), t('Add link')) : null,
       h('button', { class: 'pill wide', onclick: saveWork(true) }, s?.submitted_at ? t('Resubmit') : t('Turn in')),
       s?.submitted_at ? h('button', { class: 'text wide', onclick: saveWork(false) }, t('Unsubmit')) : h('button', { class: 'text wide', onclick: saveWork(false) }, t('Save draft'))) : null,
-    h('hr'), h('b', {}, t('Private comments')), thread(s?.private ?? [], v => api(`/posts/${pid}/private`, 'POST', { body: v }), null, t('Add private comment')));
+    has('privateComments') ? [h('hr'), h('b', {}, t('Private comments')), thread(s?.private ?? [], v => api(`/posts/${pid}/private`, 'POST', { body: v }), null, t('Add private comment'))] : null);
 }
 
 function teacherWork(d, pid) {
@@ -57,12 +57,12 @@ function teacherWork(d, pid) {
     const fb = h('input', { placeholder: t('Feedback'), value: s.feedback ?? '' }), ret = h('input', { type: 'checkbox', checked: !!s.returned });
     return h('div', { class: 'card' }, h('div', { class: 'row' }, avatar(s.student), h('h3', { class: 'grow' }, s.student), h('small', {}, s.submitted_at ? dot([t('Turned in {d}', { d: short(s.submitted_at) }), p.due && s.submitted_at > p.due && t('(late)')]) : t('Draft'))),
       h('p', { class: 'pre' }, s.text), s.files.map(f => attachment(f)),
-      h('div', { class: 'row' }, grade, fb, h('label', {}, ret, ' ' + t('Returned')),
-        h('button', { class: 'pill', onclick: safe(async () => { await api(`/submissions/${s.id}/grade`, 'PUT', { grade: grade.value, feedback: fb.value, return: ret.checked }); rerender(); }) }, t('Save'))),
-      h('b', {}, t('Private comments')), thread(s.private, v => api(`/posts/${pid}/private`, 'POST', { body: v, submission: s.id }), null, t('Add private comment')));
+      has('grades') ? h('div', { class: 'row' }, grade, fb, h('label', {}, ret, ' ' + t('Returned')),
+        h('button', { class: 'pill', onclick: safe(async () => { await api(`/submissions/${s.id}/grade`, 'PUT', { grade: grade.value, feedback: fb.value, return: ret.checked }); rerender(); }) }, t('Save'))) : null,
+      has('privateComments') ? [h('b', {}, t('Private comments')), thread(s.private, v => api(`/posts/${pid}/private`, 'POST', { body: v, submission: s.id }), null, t('Add private comment'))] : null);
   });
   return h('div', {}, h('div', { class: 'row' }, h('h3', { class: 'grow' }, t('Submissions ({n})', { n: rows.length })),
-    h('button', { class: 'pill', onclick: safe(async () => { alert(t('{n} returned', { n: (await api(`/posts/${pid}/return`, 'POST')).returned })); rerender(); }) }, t('Return all graded'))),
+    has('grades') ? h('button', { class: 'pill', onclick: safe(async () => { alert(t('{n} returned', { n: (await api(`/posts/${pid}/return`, 'POST')).returned })); rerender(); }) }, t('Return all graded')) : null),
   rows.length ? rows : h('p', { class: 'muted' }, t('Nothing turned in yet.')));
 }
 

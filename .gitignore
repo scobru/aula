@@ -1,2 +1,5 @@
 data/
 node_modules/
+web/aula_class.wasm
+web/freenet-net.js
+web/identity.wasm
