@@ -258,8 +258,10 @@ test('banned rejoin rejected, archived blocks comment delete, import clears old 
   const S = client(store);
   const tt = await T.id.create('Prof'), st = await S.id.create('Bob');
   assert.equal(T.features.quiz, false);
+  assert.equal(T.features.topics, false);
   const { id } = await T('/classes', 'POST', { name: 'Bio' }, tt);
-  const pid = (await T(`/classes/${id}/posts`, 'POST', { kind: 'assignment', title: 'Lab' }, tt)).id;
+  const pid = (await T(`/classes/${id}/posts`, 'POST', { kind: 'assignment', title: 'Lab', topic: 'Cells' }, tt)).id;
+  assert.deepEqual((await T(`/classes/${id}`, 'GET', undefined, tt)).topics, ['Cells']); // the Classwork page needs the list
   await S('/join', 'POST', { code: id }, st);
   await T(`/classes/${id}`, 'GET', undefined, tt);
   await settle();

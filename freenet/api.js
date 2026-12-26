@@ -429,7 +429,7 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
       ...live(st, 'member:').map(([k]) => ({ id: k.slice(7), name: nameOf(id, st, k.slice(7)), role: 'student' })).sort((a, b) => a.name.localeCompare(b.name))];
     const posts = (await Promise.all(live(st, 'post:').filter(([, r]) => visible(J(r), role)).map(e => postRow(id, st, e, role))))
       .sort((a, b) => (b.publish_at || b.created_at).localeCompare(a.publish_at || a.created_at));
-    return { class: { id, name: m.name, section: m.section ?? null, archived: m.archived ? 1 : 0, owner: teacher, ...(teacher && { code: id }) }, role, people, posts };
+    return { class: { id, name: m.name, section: m.section ?? null, archived: m.archived ? 1 : 0, owner: teacher, ...(teacher && { code: id }) }, role, people, posts, topics: [...new Set(posts.map(p => p.topic).filter(Boolean))] };
   });
   route('PATCH', '/classes/:id', async ({ params: [id], body }) => {
     const [st] = await need(id, 'teacher'), m = metaOf(st), name = 'name' in body ? str(body.name) : m.name;
@@ -583,6 +583,6 @@ export function createApi(store, { storage = browserStorage(), onChange = () => 
   };
   api.id = identity;
   api.ready = ready;
-  api.features = { quiz: false, files: false, links: false, grades: true, privateComments: false, audience: false, resetPassword: false, deleteClass: false };
+  api.features = { quiz: false, files: false, links: false, grades: true, privateComments: false, audience: false, resetPassword: false, deleteClass: false, topics: false, inviteLinks: false };
   return api;
 }
